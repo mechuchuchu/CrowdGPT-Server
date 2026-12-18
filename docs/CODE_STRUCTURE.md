@@ -1,5 +1,7 @@
 # Coordinator code structure
 
+See the [refactoring plan and recovery notes](REFACTOR_PLAN.md) for the next phase and verification steps.
+
 Start the application with `python server.py` or import `server:app` from
 the repository root. Deploy the complete tree, including `coordinator/`.
 The codec package is required even when the optional orchestrator is disabled.
