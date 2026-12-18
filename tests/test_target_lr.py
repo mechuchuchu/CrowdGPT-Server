@@ -173,7 +173,10 @@ class ServerTargetLrContractTests(unittest.TestCase):
     def test_server_parses_and_wires_target_lr(self):
         src = SERVER_PATH.read_text(encoding="utf-8")
         ast.parse(src, filename=str(SERVER_PATH))
-        self.assertIn("CROWDGPT_TARGET_LR", src)
+        from coordinator.config import load_cross_check
+        from unittest.mock import patch
+        with patch.dict("os.environ", CROWDGPT_TARGET_LR="0.002"):
+            self.assertEqual(load_cross_check()["TARGET_LR"], 0.002)
         self.assertIn("X-Client-Target-Lr", src)
         self.assertIn('"targetLr": pool.get("target_lr")', src)
         self.assertIn("def _pool_target_lr(", src)

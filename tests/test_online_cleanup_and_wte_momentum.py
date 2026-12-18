@@ -543,7 +543,9 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 if "weights_lock" in lock_names:
                     self.assertNotIn("_update_weight_ema", body_src)
                     self.assertNotIn("shard_lock", body_src)
-        self.assertIn('1536 * 1024 * 1024', SOURCE)
+        from coordinator.config import load_hardening
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(load_hardening(512)["KRUM_RAM_BYTES"], 1536 * 1024 * 1024)
 
 
 class HfOutboundRingBufferTests(unittest.TestCase):

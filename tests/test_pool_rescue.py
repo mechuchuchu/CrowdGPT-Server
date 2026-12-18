@@ -2,6 +2,7 @@
 that was delivered (rescue seat)."""
 
 import ast
+from coordinator import hardware
 import json
 import logging
 import math
@@ -24,6 +25,9 @@ def _load(names, ns):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
             node.decorator_list = []
             body.append(node)
+    for name in names:
+        if hasattr(hardware, name):
+            ns[name] = getattr(hardware, name)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
     missing = [n for n in names if n not in ns]
     if missing:

@@ -134,7 +134,10 @@ class ServerSourceContractTests(unittest.TestCase):
 
     def test_pool_bf16_honors_env_var(self):
         self.assertNotIn("POOL_BF16 = False", self.server_src)
-        self.assertIn('os.getenv("CROWDGPT_POOL_BF16"', self.server_src)
+        from coordinator.config import load_pool_bf16
+        from unittest.mock import patch
+        with patch.dict("os.environ", CROWDGPT_POOL_BF16=" STRICT "):
+            self.assertEqual(load_pool_bf16(), "strict")
 
     def test_eval_local_loads_engram_weights(self):
         self.assertIn("engram_latest.bin", self.eval_src)

@@ -8,6 +8,8 @@ The codec package is required even when the optional orchestrator is disabled.
 
 | Stage | Owner | Responsibility |
 | --- | --- | --- |
+| Startup settings | [config.py](../coordinator/config.py) | Read and validate submission limits, cohort targets, BF16 policy and matchmaking settings. |
+| Hardware classification | [hardware.py](../coordinator/hardware.py) | Infer missing compute capabilities, classify devices and count pool members by hardware. |
 | Task assignment | `server.py` | `get_task`, `_matchmake` and `_build_task_payload` assign clients to pools and advertise task parameters. |
 | Upload | `server.py` | Direct submissions and chunked uploads converge on `process_decompressed_payload`. |
 | Dense values | [weights.py](../coordinator/codecs/weights.py) | Convert weights into BF16, FP16 or FP8 bytes and decode dense chunks, including FP32. |
@@ -15,6 +17,24 @@ The codec package is required even when the optional orchestrator is disabled.
 | Validation and commit | `server.py` | Validate format, sizes, finite values and membership. Record accepted submissions and manage temporary files. |
 | Aggregation | `server.py`, `krum_stream.py`, `outer_step.py` | Queue eligible updates, combine deltas and update global weights. |
 | Recovery | `server.py`, [orchestrator](ORCHESTRATOR_MODULES.md) | Persist records and restore coordinator state during startup. |
+
+## Configuration boundaries
+
+The coordinator builds settings at startup. Each loader reads the current
+environment and returns a fresh value. Importing the module does not create
+the HTTP app or initialize persistent storage.
+
+| Loader | Owner in `server.py` | Input or constraint |
+| --- | --- | --- |
+| `load_hardening(tokens_per_sample)` | `HARDEN` | The dataset token count determines the default step limit. |
+| `load_cross_check()` | `CROSS_CHECK` | Invalid learning rate and warmup fall back to 0.0001 and 10 steps. |
+| `load_pool_bf16()` | `POOL_BF16` | The default `arch` mode groups clients by architecture and compute capability. |
+| `load_matchmaking()` | `MATCHMAKING` | Pool size, deadlines, throughput estimates and overflow settings use the existing pool policy. |
+
+The server still owns the mutable dictionaries, hardware registry, waiting
+clients and pool locks. Calling a loader again does not update a running
+server. Hardware helpers only inspect the arguments they receive. The
+reported compute capability takes precedence over a name-based fallback.
 
 ## Dependency rules
 
@@ -50,6 +70,7 @@ invariants when extracting upload or aggregation services.
 Run from an isolated checkout. Importing `server.py` can create local state.
 
 ```sh
+python -m pytest -q tests/test_coordinator_config.py tests/test_gpu_name_classes.py tests/test_xpu_pooling.py tests/test_pool_hardware_breakdown.py
 python -m pytest -q tests/test_weight_codecs.py tests/test_engram_q4_and_guardrails.py
 python -m pytest -q tests/test_upload_to_aggregation.py tests/test_aggregation_v2.py tests/test_sparse_delta.py tests/test_agg_queue_persistence.py
 ```

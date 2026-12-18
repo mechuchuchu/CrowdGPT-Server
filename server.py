@@ -157,6 +157,15 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
+from coordinator.config import (
+    DEFAULT_TARGET_WARMUP_STEPS, LEGACY_CLIENT_LR, MAX_TARGET_LR, MAX_TARGET_WARMUP_STEPS,
+    _env_float, _env_int, _parse_cidrs, load_cross_check, load_hardening,
+    load_matchmaking, load_pool_bf16,
+)
+from coordinator.hardware import (
+    _force_fp32_arch, _gpu_arch_class, _gpu_card_class, _infer_compute_cap,
+    _infer_xpu_family, _pool_hardware_breakdown,
+)
 from coordinator.codecs.engram import (
     ENGRAM_Q4_BLOCK, ENGRAM_Q4_LEVELS, _ENGRAM_IO_ROWS,
     _decode_engram_q4_rows, _encode_engram_q4_rows, _engram_q4_row_bytes,
@@ -1851,71 +1860,17 @@ ROUND_CONFIG = {
 }
 
 # ============ HARDENING ============
-def _env_int(name, default):
-    try: return int(os.getenv(name, str(default)))
-    except Exception: return default
-def _env_float(name, default):
-    try: return float(os.getenv(name, str(default)))
-    except Exception: return default
 ONLINE_AGG_MAX_BATCH = max(1, _env_int("CROWDGPT_ONLINE_AGG_MAX_BATCH", 8))
 OUTER_MEMMAP_EVICT_BELOW_GB = _env_float("CROWDGPT_OUTER_EVICT_BELOW_GB", 3.5)
 # Smooth async staleness damping for online pools: scale = 1 / (1 + lag_steps / half_steps).
 # At 32, a fresh pool (lag 0..4) keeps 89-100% weight while a severely stale pool (lag 64..107)
 # is damped to 23-33% so stale gradients cannot compound into runaway overshoot. Set 0 to disable.
 STALE_DAMP_HALF_STEPS = _env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
-# FL_CONFIG is built before _env_float exists; apply the env overrides here.
+# Apply overrides after the base configuration is available.
 FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
                                                FL_CONFIG["MAX_DELTA_APPLY_NORM"])
 FL_CONFIG["SERVER_LR"] = _env_float("CROWDGPT_SERVER_LR", FL_CONFIG["SERVER_LR"])
-def _parse_cidrs(raw):
-    nets = []
-    for part in (raw or "").split(","):
-        part = part.strip()
-        if not part: continue
-        try: nets.append(ipaddress.ip_network(part, strict=False))
-        except Exception: pass
-    return nets
-
-HARDEN = {
-    "MIN_TRAIN_TIME_S": _env_int("CROWDGPT_MIN_TRAIN_TIME_S", 900),
-    "MIN_SUBMIT_INTERVAL_S": _env_int("CROWDGPT_MIN_SUBMIT_INTERVAL_S", 0),
-    "TRUSTED_PROXY_NETS": _parse_cidrs(os.getenv("CROWDGPT_TRUSTED_PROXIES", "")),
-    "MAX_SUBMISSIONS_PER_CLIENT_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_CLIENT_ROUND", 0),
-    "MAX_SUBMISSIONS_PER_SUBNET_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_SUBNET_ROUND", 500),
-    "MAX_LOCAL_STEPS": _env_int("CROWDGPT_MAX_LOCAL_STEPS", 200_000),
-    "MAX_TOKENS_PER_STEP": _env_int("CROWDGPT_MAX_TOKENS_PER_STEP", int(128 * DATASET_CONFIG["tokensPerSample"] * 1.25)),
-    "MAX_TOKENS_PER_SEC": _env_float("CROWDGPT_MAX_TOKENS_PER_SEC", 1_000_000.0),
-    "REQUIRE_TASK_TICKET": os.getenv("CROWDGPT_REQUIRE_TASK_TICKET", "0") == "1",
-    "ENGRAM_ROW_NORM_MAX": _env_float("CROWDGPT_ENGRAM_ROW_NORM_MAX", 8.0),
-    "ENGRAM_FULL_TRUST_WEIGHT": _env_float("CROWDGPT_ENGRAM_FULL_TRUST_WEIGHT", 0.2),
-    "KRUM_F": _env_int("CROWDGPT_KRUM_F", 1),
-    # 1.5 GiB accommodates 2-3 sparse deltas at sparseFrac=0.0625 (~941 MB for a duo)
-    # without bypassing token-weight cross-checking while staying far under the 12-14 GiB cap.
-    "KRUM_RAM_BYTES": _env_int("CROWDGPT_KRUM_RAM_BYTES", 1536 * 1024 * 1024),
-    "TOKEN_CAP_FACTOR": _env_float("CROWDGPT_TOKEN_CAP_FACTOR", 3.0),
-    "DUP_REL_DIST": _env_float("CROWDGPT_DUP_REL_DIST", 0.02),
-    "MIN_FREE_DISK_TASK_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_TASK_BYTES", 10 * 1024**3),
-    "MIN_FREE_DISK_UPLOAD_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
-    "MAX_OPEN_UPLOADS": _env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
-    "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
-    "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
-    # The async finalize runs on a background thread with no proxy in front of it, so it
-    # waits for a slot instead of failing fast: the client polls /fl/submit/status until
-    # its 900 s deadline (SUBMIT_TRANSIENT_BUDGET_S, client.py `_await_async_finalize`)
-    # and treats a stored 503 as a lost round. That budget must also cover assembly
-    # (which precedes the wait) and processing after the slot is acquired, so the wait
-    # defaults to 480 s, leaving ~420 s of headroom.
-    "UPLOAD_SLOT_WAIT_ASYNC_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_ASYNC_S", 480),
-    "MAX_PENDING_DELTAS": _env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
-    "LOSS_CHECK_MODE": os.getenv("CROWDGPT_LOSS_CHECK_MODE", "off").strip().lower(),
-    "LOSS_CHECK_URL": os.getenv("CROWDGPT_LOSS_CHECK_URL", "").strip(),
-    "LOSS_CHECK_TOKEN": os.getenv("CROWDGPT_LOSS_CHECK_TOKEN", "").strip(),
-    "LOSS_TOLERANCE": _env_float("CROWDGPT_LOSS_TOLERANCE", 0.0),
-    "LOSS_FAIL_OPEN": os.getenv("CROWDGPT_LOSS_FAIL_OPEN", "1") == "1",
-    "LOSS_TIMEOUT_S": _env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
-    "PUBLIC_URL": os.getenv("CROWDGPT_PUBLIC_URL", "https://server.crowdgpt.net").rstrip("/"),
-}
-if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
+HARDEN = load_hardening(DATASET_CONFIG["tokensPerSample"])
 # Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
 # next to its literal, and a literal that is filled in is never replaced by the environment.
 
@@ -1962,27 +1917,7 @@ class _RedactQuerySecrets(logging.Filter):
 logging.getLogger("uvicorn.access").addFilter(_RedactQuerySecrets())
 
 # ============ CROSS-CHECK CONFIG ============
-LEGACY_CLIENT_LR = 1e-4
-MAX_TARGET_LR = 1e-2
-DEFAULT_TARGET_WARMUP_STEPS = 10
-MAX_TARGET_WARMUP_STEPS = 32
-
-CROSS_CHECK = {
-    "ENABLED": os.getenv("CROWDGPT_CROSS_CHECK_ENABLED", "1") == "1",
-    "COHORT_SIZE": _env_int("CROWDGPT_COHORT_SIZE", 3),
-    "MAX_OVERFLOW": _env_int("CROWDGPT_COHORT_MAX_OVERFLOW", 1),
-    "TARGET_BATCH_SIZE": _env_int("CROWDGPT_TARGET_BATCH_SIZE", 2),
-    "TARGET_ACCUM_STEPS": _env_int("CROWDGPT_TARGET_ACCUM_STEPS", 8),
-    "TARGET_LOCAL_STEPS": _env_int("CROWDGPT_TARGET_LOCAL_STEPS", 500),
-    "TARGET_AUTOCAST": os.getenv("CROWDGPT_TARGET_AUTOCAST", "any").strip().lower(),
-    "TARGET_OPTIMIZER": os.getenv("CROWDGPT_TARGET_OPTIMIZER", "any").strip().lower(),
-    "TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4),
-    "TARGET_WARMUP_STEPS": _env_int("CROWDGPT_TARGET_WARMUP_STEPS", DEFAULT_TARGET_WARMUP_STEPS),
-    # v2.0: threshold raised to 5.0 — cross-arch tolerated, same backend/prec/optim
-    "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
-    "BAN_THRESHOLD": _env_int("CROWDGPT_BYZANTINE_BAN_THRESHOLD", 3),
-}
-if CROSS_CHECK["COHORT_SIZE"] < 2: CROSS_CHECK["COHORT_SIZE"] = 3
+CROSS_CHECK = load_cross_check()
 
 # Two-delta pools have no core pair to calibrate a 5x threshold against, so judge the two
 # failure modes separately instead of on a raw L2 distance:
@@ -1994,29 +1929,7 @@ if CROSS_CHECK["COHORT_SIZE"] < 2: CROSS_CHECK["COHORT_SIZE"] = 3
 N2_MAX_NORM_RATIO = _env_float("CROWDGPT_N2_MAX_NORM_RATIO", 4.0)
 N2_MIN_COS = _env_float("CROWDGPT_N2_MIN_COS", 0.5)
 
-# bf16 in cross-checked pools. bf16 matmuls differ between GPU models/kernels, and over a few hundred
-# steps the tiny differences grow, so honest members get flagged as divergent.
-#   "off"    every cross-checked pool trains in fp32 (clients with bf16 are told to disable autocast)
-#   "arch"   (default) bf16 only between members of the SAME GPU generation (same arch class AND same compute
-#            capability, e.g. Ada with Ada); anything else -> fp32
-#   "strict" like "arch" but also the same card model (4090 with 4090 only)
-#   "on"     previous behaviour (bf16 pools may mix generations)
-# Power-solo pools are not cross-checked, so they keep the client's native precision in every mode.
-POOL_BF16 = (os.getenv("CROWDGPT_POOL_BF16", "arch") or "arch").strip().lower()
-if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
-if CROSS_CHECK["MAX_OVERFLOW"] < 0: CROSS_CHECK["MAX_OVERFLOW"] = 0
-if CROSS_CHECK["MAX_OVERFLOW"] > 2: CROSS_CHECK["MAX_OVERFLOW"] = 2
-if CROSS_CHECK["TARGET_BATCH_SIZE"] < 0: CROSS_CHECK["TARGET_BATCH_SIZE"] = 0
-if CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] < 1.01: CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] = 1.01
-if CROSS_CHECK["TARGET_AUTOCAST"] not in ("bf16", "fp32", "any"): CROSS_CHECK["TARGET_AUTOCAST"] = "bf16"
-if CROSS_CHECK["TARGET_OPTIMIZER"] not in ("adamw_fp32", "adamw8bit", "any"):
-    CROSS_CHECK["TARGET_OPTIMIZER"] = "any"
-if (not math.isfinite(CROSS_CHECK["TARGET_LR"])
-        or CROSS_CHECK["TARGET_LR"] <= 0.0
-        or CROSS_CHECK["TARGET_LR"] > MAX_TARGET_LR):
-    CROSS_CHECK["TARGET_LR"] = LEGACY_CLIENT_LR
-if CROSS_CHECK["TARGET_WARMUP_STEPS"] < 0 or CROSS_CHECK["TARGET_WARMUP_STEPS"] > MAX_TARGET_WARMUP_STEPS:
-    CROSS_CHECK["TARGET_WARMUP_STEPS"] = DEFAULT_TARGET_WARMUP_STEPS
+POOL_BF16 = load_pool_bf16()
 
 # ============ MATCHMAKING CONFIG ============
 # A pool whose training runs past the round boundary is force-completed by the watchdog with
@@ -2029,78 +1942,7 @@ if CROSS_CHECK["TARGET_WARMUP_STEPS"] < 0 or CROSS_CHECK["TARGET_WARMUP_STEPS"] 
 ROUND_END_MARGIN_S = _env_int("CROWDGPT_ROUND_END_MARGIN_S", 300)
 ROUND_END_MIN_TRAIN_S = _env_int("CROWDGPT_ROUND_END_MIN_TRAIN_S", 600)
 
-MATCHMAKING = {
-    # A pool is a DUO.  The rescue seat made it a trio whenever anybody was starved, and a
-    # trio needs 3/3 deltas before it can complete: measured on 2026-12-02 with 22 clients,
-    # 4 of the 6 training pools were trios and none of them completed, while every
-    # submission landed as "1/3" or "2/3".  A third client only has a job when the two
-    # members DISAGREE (arbitration), never as an up-front seat.
-    "POOL_SIZE":         _env_int("CROWDGPT_POOL_SIZE", 2),
-    "POOL_OVERFLOW_MAX": _env_int("CROWDGPT_POOL_OVERFLOW_MAX", 0),
-    "STARVED_ADMIT_S":   _env_int("CROWDGPT_STARVED_ADMIT_S", 600),
-    # POOL_TIMEOUT_S is the *ticket* TTL and stays longer than a round on purpose: a CPU peer
-    # legitimately needs hours, and shortening it here would answer its upload with 403
-    # ticket_expired.  POOL_COMPLETE_S is the separate completion deadline: a duo must
-    # resolve inside its round instead of waiting for a member that will never deliver.
-    "POOL_TIMEOUT_S":    _env_int("CROWDGPT_POOL_TIMEOUT_S", 4 * 60 * 60),
-    "POOL_COMPLETE_S":   _env_int("CROWDGPT_POOL_COMPLETE_S", 75 * 60),
-    # Share of POOL_COMPLETE_S a pool's slowest MEASURED member may spend training (clients
-    # that send X-Client-Tokens-Per-Sec).  The rest is for the weight download, the upload
-    # and the partner.  0 turns the throughput cap off; values above 1 are clamped to 1.
-    "STEP_BUDGET_FRACTION": _env_float("CROWDGPT_STEP_BUDGET_FRACTION", 0.6),
-    # Assumed tok/s for a member that sent NO measured throughput (first task on a
-    # device, or a client too old to send X-Client-Tokens-Per-Sec).  Such a member
-    # used to be ignored by both step caps, so a fast-looking peer (or nobody)
-    # sized its task and a slow unmeasured member trained flat-out into the
-    # round/pool deadline and had its work discarded.  Now it BINDS at this
-    # assumed rate -- the slowest GPU/CPU measured in the fleet (890M iGPU ~450
-    # tok/s, CPU ~150 tok/s) -- until its first measured task replaces the
-    # assumption.  0 restores the old ignore-unmeasured behaviour.
-    "UNMEASURED_TOK_S": _env_float("CROWDGPT_UNMEASURED_TOK_S", 450.0),
-    "UNMEASURED_CPU_TOK_S": _env_float("CROWDGPT_UNMEASURED_CPU_TOK_S", 150.0),
-    "FORMING_TIMEOUT_S": _env_int("CROWDGPT_FORMING_TIMEOUT_S", 30 * 60),
-    "HW_BS_TOLERANCE":   _env_float("CROWDGPT_HW_BS_TOLERANCE", 1.0),
-    # v2.2: solo BF16 pools dissolve after BF16_SOLO_DISSOLVE_S.
-    "BF16_SOLO_DISSOLVE_S": _env_int("CROWDGPT_BF16_SOLO_DISSOLVE_S", 30 * 60),
-    # v2.2: solo FP32 pools dissolve after FP32_SOLO_DISSOLVE_S.
-    # Default = 60 min so bf16 clients in solo bf16 pools (dissolving at 30 min)
-    # have time to free up and join a still-forming fp32 pool before it dissolves.
-    # Prevents the pathological loop where 1 fp32 + 1 bf16 client both dissolve
-    # at the same time, both retry, both create solo pools, repeat forever.
-    "FP32_SOLO_DISSOLVE_S": _env_int("CROWDGPT_FP32_SOLO_DISSOLVE_S", 60 * 60),
-    # After waiting solo for FALLBACK_WAIT_S, allow cross-generation bf16 peers to pair in
-    # forced-fp32 and adamw8bit/adamw_fp32 peers to pair in forced-adamw_fp32 so multi-GPU
-    # and mixed-hardware fleets don't deadlock for 30 min. Same-actor guard and mandatory
-    # cross-check remain strictly enforced. 0 disables fallback.
-    "FALLBACK_WAIT_S": _env_int("CROWDGPT_MATCH_FALLBACK_S", 90),
-    # When a duo is left with one useful member (the other went silent, handed its task back,
-    # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
-    # another client instead of discarding the delta already delivered.  Unlike the old
-    # overflow seat this never grows the pool's target: it still closes at POOL_SIZE deltas.
-    "RESCUE_ENABLED":     os.getenv("CROWDGPT_POOL_RESCUE", "1") != "0",
-    # Round time a rescue seat needs to be worth opening, after ROUND_END_MARGIN_S.
-    "RESCUE_MIN_LEFT_S":  _env_int("CROWDGPT_RESCUE_MIN_LEFT_S", 15 * 60),
-    # Added to a candidate's projected training time for the weight download.
-    "RESCUE_DL_MARGIN_S": _env_int("CROWDGPT_RESCUE_DL_MARGIN_S", 300),
-}
-if MATCHMAKING["FALLBACK_WAIT_S"] < 0: MATCHMAKING["FALLBACK_WAIT_S"] = 0
-if MATCHMAKING["POOL_SIZE"] < 2: MATCHMAKING["POOL_SIZE"] = 2
-if MATCHMAKING["BF16_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["BF16_SOLO_DISSOLVE_S"] = 60
-if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = 60
-_sbf = MATCHMAKING["STEP_BUDGET_FRACTION"]
-MATCHMAKING["STEP_BUDGET_FRACTION"] = min(1.0, max(0.0, _sbf)) if math.isfinite(_sbf) else 0.6
-for _uk, _ud in (("UNMEASURED_TOK_S", 450.0), ("UNMEASURED_CPU_TOK_S", 150.0)):
-    _uv = MATCHMAKING[_uk]
-    MATCHMAKING[_uk] = _uv if (math.isfinite(_uv) and _uv >= 0) else _ud
-# Sanity: fp32 solo must outlast bf16 solo, otherwise the mixed-client
-# infinite-loop case comes back. If someone configured them backwards,
-# bump FP32 to BF16 + FORMING_TIMEOUT_S.
-if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] <= MATCHMAKING["BF16_SOLO_DISSOLVE_S"]:
-    MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = (
-        MATCHMAKING["BF16_SOLO_DISSOLVE_S"] + MATCHMAKING["FORMING_TIMEOUT_S"]
-    )
-MATCHMAKING["POOL_OVERFLOW_MAX"] = POOL_POLICY.resolve_overflow_max(MATCHMAKING["POOL_OVERFLOW_MAX"])
-MATCHMAKING["STARVED_ADMIT_S"] = POOL_POLICY.resolve_starved_s(MATCHMAKING["STARVED_ADMIT_S"])
+MATCHMAKING = load_matchmaking()
 
 # Peers currently waiting for a task, with the moment they started waiting. The
 # server stamps this itself: a client cannot claim to have been starved, so the
@@ -2533,43 +2375,6 @@ def compute_global_rank(user_uuid: str) -> int:
         for i, u in enumerate(sorted_users):
             if u["uuid"] == user_uuid: return i + 1
     return 0
-def _infer_compute_cap(gpu_name: str, backend: str) -> str:
-    """Fallback cc inference from GPU name when the client doesn't send
-    X-Client-Compute-Cap. Client header (when present) is authoritative."""
-    b = (backend or "").upper()
-    if b == "ROCM": return "gfx_unknown"
-    if b == "XPU": return _infer_xpu_family(gpu_name)
-    g = (gpu_name or "").lower().strip()
-    if not g: return ""
-    if any(x in g for x in ("gb10","dgx spark")):                          return "sm_121"
-    if any(x in g for x in ("gb200","b100","b200","grace blackwell")):     return "sm_100"
-    if "rtx pro" in g and "blackwell" in g:                                 return "sm_120"
-    if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "sm_120"
-    if any(x in g for x in ("h100","h200","gh200","hopper")):              return "sm_90"
-    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40",
-                            "l4 ","l40","rtx 6000 ada")) or g.endswith(" l4"): return "sm_89"
-    if "a100" in g:                                                         return "sm_80"
-    if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30",
-                            "a6000","a5000","a4000","a10g","a10","a30","a40")): return "sm_86"
-    if any(x in g for x in ("2080","2070","2060","rtx 20","t4","titan rtx",
-                            "quadro rtx")):                                 return "sm_75"
-    if "v100" in g:                                                         return "sm_70"
-    if any(x in g for x in ("1080","1070","1060","1050","titan x")):        return "sm_61"
-    return ""
-
-def _infer_xpu_family(gpu_name: str) -> str:
-    """Intel GPU generation for an XPU client. Clients send no compute cap for
-    XPU, and bf16 pools in "arch"/"strict" mode reject an empty one, so without
-    this every bf16 XPU client sat alone in its own pool."""
-    g = (gpu_name or "").lower()
-    if "max" in g and "data center" in g:            return "xe_hpc"
-    if "flex" in g and "data center" in g:           return "xe_hpg"
-    if re.search(r"\barc\D*\bb\d{2,3}\b", g):        return "xe2_hpg"   # Battlemage: B570, B580, Pro B60
-    if re.search(r"\barc\D*\ba\d{2,3}m?\b", g):      return "xe_hpg"    # Alchemist: A380, A770, Pro A60
-    if re.search(r"\b1[34]0v\b", g):                 return "xe2_lpg"   # Lunar Lake iGPU
-    if "arc" in g:                                   return "xe_lpg"    # Meteor/Arrow Lake iGPU "Arc Graphics"
-    return "xpu_unknown"
-
 def _compute_cap_for(client_key: str) -> str:
     return (client_hardware.get(client_key) or {}).get("compute_cap") or ""
 
@@ -3370,61 +3175,6 @@ def _crash_recovery():
 def _active_client_count() -> int:
     now = time.time()
     return sum(1 for ts in active_clients.values() if now - ts < FL_CONFIG["IP_TIMEOUT_S"])
-
-# ============ GPU CLASSIFICATION ============
-def _gpu_arch_class(gpu_name: str) -> str:
-    g = (gpu_name or "").lower().strip()
-    if not g: return "unknown"
-    if any(x in g for x in ("gb10","gb200","b100","b200","dgx spark","grace blackwell")): return "blackwell_dc"
-    if "rtx pro" in g and "blackwell" in g: return "blackwell_rtx"   # RTX PRO 4000-6000 Blackwell, sm_120
-    if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "blackwell_rtx"
-    if any(x in g for x in ("h100","h200","gh200","hopper")): return "hopper"
-    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40","l4 ","l40","rtx 6000 ada")) or g.endswith(" l4"): return "ada"
-    if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30","a100","a6000","a5000","a4000","a10g","a10","a30","a40")): return "ampere"
-    if any(x in g for x in ("2080","2070","2060","rtx 20","t4","titan rtx","quadro rtx")): return "turing"
-    if any(x in g for x in ("1080","1070","1060","1050","titan x","titan v")): return "pascal"
-    if "v100" in g: return "volta"
-    if "arc" in g: return "intel_arc"
-    if any(x in g for x in ("radeon","mi250","mi300","mi210","mi100")): return "rocm"
-    return "unknown"
-
-def _gpu_card_class(gpu_name: str) -> str:
-    g = (gpu_name or "").lower().strip()
-    if not g: return "unknown"
-    if any(x in g for x in ("gb10","dgx spark","grace blackwell")): return "gb10"
-    if "rtx pro" in g:   # RTX PRO Blackwell: 6000, 5000, 4500, 4000, 2000
-        for x in ("6000", "5000", "4500", "4000", "2000"):
-            if f"rtx pro {x}" in g: return f"rtx pro {x}"
-    for x in ("5090","5080","5070","5060","5050","h100","h200","gh200",
-              "4090","4080","4070","4060","4050","3090","3080","3070","3060","3050",
-              "2080","2070","2060","1660","1650","1080","1070","1060","1050"):
-        if x in g: return x
-    if "l40" in g: return "l40"
-    if "l4 " in g or g.endswith(" l4"): return "l4"
-    for x in ("a100","a6000","a5000","a4000","a10g","a10","a30","a40"):
-        if x in g: return x
-    if "t4" in g: return "t4"
-    if "v100" in g: return "v100"
-    return _gpu_arch_class(gpu_name)
-
-def _pool_hardware_breakdown(pool_list) -> dict:
-    breakdown = {}
-    for pool in pool_list:
-        sig = pool.get("hardware_sig", ())
-        if len(sig) < 5: continue
-        key = f"{sig[0]}-{sig[2]}-{sig[4]}"
-        counts = breakdown.setdefault(key, {
-            "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
-        })
-        status = pool.get("status")
-        if status in counts:
-            counts[status] += 1
-        counts["clients"] += len(pool.get("clients", []))
-    return breakdown
-
-def _force_fp32_arch(gpu_name: str) -> bool:
-    a = _gpu_arch_class(gpu_name)
-    return a in ("pascal", "turing", "volta", "hopper", "blackwell_dc", "unknown")
 
 # ============ MATCHMAKING (STRICT, FP32-FIRST, v2.3) ============
 def _hw_signature(client_key: str) -> tuple:

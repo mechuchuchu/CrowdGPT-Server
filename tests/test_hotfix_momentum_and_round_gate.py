@@ -2,6 +2,7 @@
 and rollback when _activate_pool declines activation near a round boundary."""
 
 import ast
+from coordinator import hardware
 import logging
 import math
 import secrets
@@ -24,6 +25,9 @@ def _load(names, ns):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
             node.decorator_list = []
             body.append(node)
+    for name in names:
+        if hasattr(hardware, name):
+            ns[name] = getattr(hardware, name)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
     return ns
 

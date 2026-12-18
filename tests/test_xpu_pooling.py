@@ -1,6 +1,7 @@
 """XPU clients send no compute cap; the server must infer one so bf16 XPU pools can form."""
 
 import ast
+from coordinator import hardware
 import re
 import unittest
 from pathlib import Path
@@ -14,6 +15,9 @@ NAMES = ("_infer_compute_cap", "_infer_xpu_family", "_gpu_arch_class",
 def _load(pool_bf16):
     body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in NAMES]
     ns = {"re": re, "POOL_BF16": pool_bf16, "client_hardware": {}}
+    for name in NAMES:
+        if hasattr(hardware, name):
+            ns[name] = getattr(hardware, name)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
     return ns
 

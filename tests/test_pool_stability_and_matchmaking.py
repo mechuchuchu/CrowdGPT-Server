@@ -1,6 +1,7 @@
 """Regression tests for per-pool snapshot pinning, HF staleness window, and safe matchmaking fallback."""
 
 import ast
+from coordinator import hardware
 import gc
 import logging
 import secrets
@@ -24,6 +25,9 @@ def _load(names, ns):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
             node.decorator_list = []
             body.append(node)
+    for name in names:
+        if hasattr(hardware, name):
+            ns[name] = getattr(hardware, name)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
     return ns
 
@@ -325,7 +329,11 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         self.assertFalse(ok(cuda_noeng, cuda_engram, allow_fallback=True))
 
     def test_upload_concurrency_default_raised(self):
-        self.assertIn('_env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6)', SOURCE)
+        from unittest.mock import patch
+        from coordinator.config import load_hardening
+
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(load_hardening(512)["MAX_CONCURRENT_UPLOADS"], 6)
 
 
 if __name__ == "__main__":

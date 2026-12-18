@@ -179,16 +179,20 @@ class ServerWarmupContractTests(unittest.TestCase):
     def test_server_wires_warmup_and_drops_dead_fl_config_target_lr(self):
         src = SERVER_PATH.read_text(encoding="utf-8")
         ast.parse(src, filename=str(SERVER_PATH))
-        self.assertIn("CROWDGPT_TARGET_WARMUP_STEPS", src)
+        from coordinator import config
+        from unittest.mock import patch
+        with patch.dict("os.environ", {"CROWDGPT_TARGET_WARMUP_STEPS": "7"}, clear=True):
+            settings = config.load_cross_check()
+            self.assertEqual(settings["TARGET_WARMUP_STEPS"], 7)
+            self.assertEqual(settings["TARGET_LR"], 1e-4)
         self.assertIn("X-Client-Target-Warmup", src)
         self.assertIn('"targetWarmupSteps":', src)
         self.assertIn("def _pool_target_warmup_steps(", src)
         # Ensure dead unused key from FL_CONFIG is cleaned up and safe cooldown defaults are active
         self.assertNotIn('"TARGET_LR":2e-4', src)
-        self.assertIn('"TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4)', src)
         self.assertRegex(src, r"CROWDGPT_OUTER_MOMENTUM\s*=\s*0\.[5-8]\d*")
-        self.assertIn("LEGACY_CLIENT_LR = 1e-4", src)
-        self.assertIn("MAX_TARGET_WARMUP_STEPS = 32", src)
+        self.assertEqual(config.LEGACY_CLIENT_LR, 1e-4)
+        self.assertEqual(config.MAX_TARGET_WARMUP_STEPS, 32)
         self.assertIn("X-Client-Compiled", src)
 
     def test_compiled_vs_eager_matchmaking_separates_strictly_and_allows_fallback(self):
