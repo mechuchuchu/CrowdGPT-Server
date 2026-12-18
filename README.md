@@ -2,6 +2,8 @@
 
 The coordinator of [CrowdGPT](https://github.com/Vxtzq/CrowdGPT). It matches volunteer clients into pools, hands out training tasks, checks and applies the weight deltas they upload, and publishes the model to Hugging Face ([Vxtzq/Crowd-v1.6](https://huggingface.co/Vxtzq/Crowd-v1.6)).
 
+See the [code structure guide](docs/CODE_STRUCTURE.md) for module responsibilities, state ownership and tests.
+
 ## How it works
 
 A client calls `GET /fl/task` and joins a pool of two (`CROWDGPT_POOL_SIZE`) with matching backend, precision and optimizer; after 90 seconds without a strict match, looser matches are allowed. Every member of a pool gets the same data slice, seed and step count, so honest members produce nearly the same delta. Clients upload their deltas in chunks. Once a pool has all its deltas, the server compares them and queues the pool; queued pools are applied to the global model one update per pool, and the new weights are published to Hugging Face, where clients download them for their next task. A pool has 75 minutes (`CROWDGPT_POOL_COMPLETE_S`) to finish: a member that stops responding is dropped, and at the deadline the pool completes with the deltas it has, or is dissolved if it has none.
