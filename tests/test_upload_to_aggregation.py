@@ -10,6 +10,7 @@ and that the applied update is exactly `lr * pool_w * step_scale * delta`.
 Run:  python3 -m unittest discover -s tests -v
 """
 import gzip
+import asyncio
 import hashlib
 import json
 import math
@@ -20,6 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -167,6 +169,93 @@ class UploadToAggregationTest(unittest.TestCase):
             f.write(client_payload(vec, eng=eng, **kw))
         resp = server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
         return resp
+
+    def test_chunked_submission_then_direct_retry_preserves_first_file(self):
+        vec = [0.05] * MODEL_SIZE
+        payload = client_payload(vec)
+        split = (len(payload) + 1) // 2
+        meta = dict(taskId="task-1", totalBytes=len(payload), chunks=2, chunkSize=split,
+                    checksum=hashlib.sha256(payload).hexdigest(), weightFormat="bf16",
+                    hasEngram=False, engramSparseCount=0)
+        request = _Req()
+        root = Path(self.tmp) / "uploads"
+        with mock.patch.multiple(server, UPLOAD_DIR=root, OBJECT_STORE=None,
+                                 get_client_key=lambda req: CLIENT_KEY,
+                                 _banned_reason=lambda req: None,
+                                 _check_upload_admission=lambda size: None), \
+             mock.patch.object(server.time, "time", return_value=time.time()), \
+             mock.patch.object(server, "_persist_submission") as persist:
+            uid = server._init_upload(request, meta, "127.0.0.1", CLIENT_KEY)["uploadId"]
+            self.addCleanup(server._active_uploads.pop, uid, None)
+            for index in (1, 0):
+                async def stream():
+                    yield payload[index * split:(index + 1) * split]
+                request.stream = stream
+                asyncio.run(server.submit_chunk(request, uid, index))
+            result = server._finalize_upload(request, {}, uid)
+            path = Path(result["savedPath"])
+            first = path.read_bytes()
+            self.assertFalse(list(root.iterdir()))
+            self.assertEqual(self._submit(vec)["reason"], "already_submitted")
+            self.assertEqual(path.read_bytes(), first)
+            self.assertEqual(list(server.DELTA_TEMP_DIR.iterdir()), [path])
+            persist.assert_called_once()
+
+    def test_bad_header_returns_400_without_creating_delta(self):
+        path = Path(self.tmp) / "bad.bin"
+        for data, detail in ((b"x", "Invalid payload"), (b"[]", "Invalid payload"),
+                             (b'{"taskId":[]}', "Invalid taskId"),
+                             (b"{", "Invalid JSON"), (b"\xff", "Invalid JSON")):
+            with self.subTest(data=data):
+                path.write_bytes(struct.pack("<I", len(data)) + data if data != b"x" else data)
+                with self.assertRaises(server.HTTPException) as error:
+                    server.process_decompressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req())
+                self.assertEqual((error.exception.status_code, error.exception.detail), (400, detail))
+                self.assertFalse(list(server.DELTA_TEMP_DIR.iterdir()))
+
+    def _submit_during_change(self, change):
+        write_tail = server._write_engram_tail_from_file
+
+        def change_after_write(*args, **kwargs):
+            write_tail(*args, **kwargs)
+            change()
+
+        with mock.patch.object(server, "_write_engram_tail_from_file", change_after_write), \
+             mock.patch.object(server, "_count_submission") as count, \
+             mock.patch.object(server, "_persist_submission") as persist:
+            try:
+                return self._submit([0.05] * MODEL_SIZE)
+            finally:
+                count.assert_not_called()
+                persist.assert_not_called()
+                self.assertEqual(server.pools["p1"]["deltas"], {})
+                self.assertEqual(list(server.DELTA_TEMP_DIR.iterdir()), [])
+
+    def test_task_removed_during_write(self):
+        with self.assertRaises(server.HTTPException) as error:
+            self._submit_during_change(lambda: server.db["tasks"].pop("task-1"))
+        self.assertEqual((error.exception.status_code, error.exception.detail), (404, "Task expired"))
+
+    def test_ticket_expires_during_write(self):
+        server.task_tickets[CLIENT_KEY] = {"taskId": "task-1", "createdAt": time.time() - 1200, "expiresAt": time.time() + 60}
+        with self.assertRaises(server.HTTPException) as error:
+            self._submit_during_change(lambda: server.task_tickets[CLIENT_KEY].update(expiresAt=0))
+        self.assertEqual(error.exception.status_code, 403)
+        self.assertEqual(error.exception.detail, {"reason": "ticket_expired"})
+
+    def test_round_advances_during_write(self):
+        result = self._submit_during_change(lambda: server.round_state.update(current_round=4))
+        self.assertEqual(result["reason"], "stale_round")
+
+    def test_pool_member_removed_during_write(self):
+        result = self._submit_during_change(lambda: server.pools["p1"]["clients"].remove(CLIENT_KEY))
+        self.assertEqual(result["reason"], "not_pool_member")
+
+    def test_disk_failure_discards_unpublished_file(self):
+        def fail():
+            raise OSError("disk full")
+        with self.assertRaisesRegex(OSError, "disk full"):
+            self._submit_during_change(fail)
 
     def test_submission_records_optimizer_steps(self):
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]

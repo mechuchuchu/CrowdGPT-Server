@@ -371,8 +371,10 @@ class StreamingEngramSubmitTests(unittest.TestCase):
             "_projection_required": lambda: False,
             "_EMB_SHARED_AT": "2026-12-05T18:00:00Z",
         }
+        from coordinator.submissions import read_header, PreparedDelta
+        ns.update(read_header=read_header, PreparedDelta=PreparedDelta)
         _load_server_funcs(
-            ("_write_engram_tail_from_file", "process_decompressed_payload"),
+            ("_write_engram_tail_from_file", "_prepare_submission", "process_decompressed_payload"),
             ns,
         )
         # We want to verify everything up to writing the final delta file; intercept

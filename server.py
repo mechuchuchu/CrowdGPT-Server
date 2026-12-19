@@ -168,6 +168,7 @@ from coordinator.config import (
 )
 from coordinator import upload_sessions
 from coordinator.runtime import CoordinatorRuntime
+from coordinator.submissions import PreparedDelta, read_header
 from coordinator.state.weights import WeightState
 from coordinator.hardware import (
     _force_fp32_arch, _gpu_arch_class, _gpu_card_class, _infer_compute_cap,
@@ -6018,14 +6019,8 @@ def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
     """
     try:
         with open(dec_path, 'rb') as f:
-            raw = f.read(4)
-            if len(raw) < 4: return None
-            n = int.from_bytes(raw, "little")
-            if n == 0 or n > MAX_SUBMIT_HEADER_BYTES:
-                log.warning(f"⚠️ submit header length {n:,} refused (cap {MAX_SUBMIT_HEADER_BYTES:,} B)")
-                return None
-            body = json.loads(f.read(n).decode("utf-8"))
-        tid = body.get("taskId") if isinstance(body, dict) else None
+            body = read_header(f, MAX_SUBMIT_HEADER_BYTES)
+        tid = body.get("taskId")
         return str(tid) if tid else None
     except Exception:
         return None
@@ -6049,26 +6044,24 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
     if _receipt_reason:
         log.warning(f"🚫 {client_key}: receipt rejected ({_receipt_reason})")
         raise HTTPException(status_code=403, detail={"reason": _receipt_reason})
+    prepared = _prepare_submission(dec_path, client_ip, client_key, init_meta)
+    if not isinstance(prepared, PreparedDelta):
+        return prepared  # Quota or stale round response.
+    try:
+        return _commit_submission(prepared, request)
+    finally:
+        prepared.discard_unpublished()
+
+
+def _prepare_submission(dec_path, client_ip, client_key, init_meta):
+    """Decode, validate and stage the normalized delta without publishing it."""
     temp_delta_path = None; temp_engram_path = None; final_delta_path = None
     try:
         with open(dec_path, 'rb') as dec_f:
-            payload_len_bytes = dec_f.read(4)
-            if len(payload_len_bytes) < 4: raise HTTPException(status_code=400, detail="Invalid payload")
-            payload_len = struct.unpack('<I', payload_len_bytes)[0]
-            if payload_len > MAX_SUBMIT_HEADER_BYTES:
-                raise HTTPException(status_code=400, detail="Header too large")
-            payload_bytes = dec_f.read(payload_len)
-            if len(payload_bytes) < payload_len: raise HTTPException(status_code=400, detail="Incomplete JSON")
-            body = json.loads(payload_bytes.decode('utf-8'))
-            if init_meta:
-                for k in ("taskId", "weightFormat", "hasEngram", "engramSparseCount"):
-                    if k in init_meta and body.get(k) != init_meta.get(k):
-                        raise HTTPException(status_code=400, detail=f"Init mismatch: {k}")
-                if "engramCodec" in init_meta:
-                    _init_ec = str(init_meta.get("engramCodec") or "bf16").strip().lower()
-                    _body_ec = str(body.get("engramCodec") or "bf16").strip().lower()
-                    if _body_ec != _init_ec:
-                        raise HTTPException(status_code=400, detail="Init mismatch: engramCodec")
+            try:
+                body = read_header(dec_f, MAX_SUBMIT_HEADER_BYTES, init_meta)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
             _q = _check_submission_quota(client_key, client_ip)
             if _q:
                 log.warning(f"🚫 {client_key} over quota ({_q}); delta discarded")
@@ -6272,6 +6265,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             task_id = body.get("taskId")
             task_meta = db["tasks"].get(task_id)
             if task_meta is None: raise HTTPException(status_code=404, detail="Task expired")
+            pool_id = task_meta.get("poolId")
             if task_meta.get("round") != round_state["current_round"]:
                 log.info(f"🚫 {client_key}: stale submission — task round {task_meta.get('round')}, current round {round_state['current_round']}")
                 return _duplicate_response("stale_round", client_key)
@@ -6395,7 +6389,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 raise HTTPException(status_code=400, detail=f"Delta too large ({submitted_norm:.2f})")
             ts = int(time.time() * 1000)
             safe_key = client_key.replace(":", "_").replace(".", "_")
-            final_delta_path = str(DELTA_TEMP_DIR / f"delta_{safe_key}_{ts}.bin")
+            final_delta_path = str(DELTA_TEMP_DIR / f"delta_{safe_key}_{ts}_{uuid.uuid4().hex}.bin")
             delta_metadata = {"nodeKey": client_key, "nodeIp": client_ip,
                 "ticketId": ((init_meta or {}).get("ticketId") or body.get("ticketId")),
                 "checksum": ((init_meta or {}).get("checksum") or body.get("checksum")),
@@ -6477,88 +6471,109 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             temp_engram_path = None
             if temp_delta_path and os.path.exists(temp_delta_path): os.unlink(temp_delta_path)
             temp_delta_path = None
-            submitted_path = None
-            pool_for_completion = None
-            with pool_lock:
-                if round_state.get("is_aggregating", False):
-                    log.warning(f"🚫 {client_key}: round ended during upload; discarding")
-                    return _duplicate_response("round_ended_during_upload", client_key)
-                _q = _check_submission_quota(client_key, client_ip)
-                if _q:
-                    log.warning(f"🚫 {client_key} over quota ({_q}); discarded")
-                    return _duplicate_response(_q, client_key)
-                pool_id = task_meta.get("poolId")
-                pool = pools.get(pool_id) if pool_id else None
-                if not pool or pool["status"] != "training":
-                    log.warning(f"🚫 {client_key}: pool {pool_id} missing/not training")
-                    return _duplicate_response("pool_gone", client_key)
-
-                # NEW: the submitter must be one of the clients the server
-                # itself placed in this pool. Closes the "fill remaining
-                # delta slots from outside" attack even if an attacker gets
-                # past submit_init via a stale uploadId or direct /fl/submit.
-                if client_key not in pool["clients"]:
-                    log.warning(f"🚫 {client_key}: not a member of pool {pool_id} — rejecting submission")
-                    return _duplicate_response("not_pool_member", client_key)
-
-                if client_key in pool["deltas"]:
-                    log.warning(f"🚫 {client_key}: already submitted to {pool_id}")
-                    return _duplicate_response("already_submitted", client_key)
-                _count_submission(client_key, client_ip, task_id)
-                pool["deltas"][client_key] = final_delta_path
-                pool.setdefault("submitted_at", {})[client_key] = time.time()
-                _persist_submission(pool, client_key, final_delta_path, delta_metadata,
-                                    user_uuid=((get_current_user(request) or {}).get("uuid")))
-                submitted_path = final_delta_path
-                final_delta_path = None
-                client_pool_map.pop(client_key, None)
-                entry = round_state["participating_clients"].get(client_key)
-                if entry is None:
-                    round_state["participating_clients"][client_key] = {
-                        "joined": time.time(), "submitted": True, "ultimatum_sent": False, "poolId": pool_id}
-                else:
-                    entry["submitted"] = True; entry["ultimatum_sent"] = False; entry["poolId"] = pool_id
-                n_sub = len(pool["deltas"]); n_need = len(pool["clients"])
-                log.info(f"📥 {client_key} → pool {pool_id} ({n_sub}/{n_need}, chunk={pool['chunk_idx']}, "
-                         f"norm={delta_norm:.2f}, cc={cc_used}, "
-                         f"tgt_opt={_norm_opt(task_meta.get('targetOptimizer'))}, "
-                         f"tokens={delta_metadata['tokensProcessed']:,})")
-                PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
-                if _maybe_complete_pool(pool): pool_for_completion = pool
-                client_last_submit[client_key] = time.time()
-            if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
-            with stats_lock:
-                global_stats["totalTokens"] += delta_metadata["tokensProcessed"]
-                global_stats["totalSteps"] += local_steps
-                if loss_float is not None and loss_float > 0:
-                    global_stats["lastLoss"] = loss_float
-                    global_stats["lossHistory"].append(loss_float)
-                    global_stats["lossHistory"] = global_stats["lossHistory"][-100:]
-                lora_stats["total_submissions"] += 1
-                lora_stats["rank_distribution"][str(rank)] = lora_stats["rank_distribution"].get(str(rank), 0) + 1
-                lora_stats["last_update"] = datetime.now(timezone.utc).isoformat()
-            auth_user = get_current_user(request)
-            if auth_user:
-                with users_lock:
-                    ur = users_db["users"].get(auth_user["uuid"])
-                    if ur:
-                        ur["stats"]["totalTokens"] = ur["stats"].get("totalTokens", 0) + delta_metadata["tokensProcessed"]
-                        ur["stats"]["totalSteps"] = ur["stats"].get("totalSteps", 0) + local_steps
-                        _credit_daily(ur["stats"], delta_metadata["tokensProcessed"], local_steps)
-                        save_users_db()
-            with _commit_lock:
-                # The crash-recovery record only; the display files (status.json,
-                # leaderboard.json, public log) are debounced by the status writer, so a
-                # submission's latency no longer scales with the size of users.json.
-                save_global_state()
-            _mark_status_dirty()
-            return {"status": "success", "globalStep": weight_state.step, "normalized": delta_metadata["normalized"],
-                "round": round_state["current_round"], "loss": loss_float, "savedPath": submitted_path}
+            prepared = PreparedDelta(final_delta_path, delta_metadata, task_meta, pool_id)
+            final_delta_path = None
+            return prepared
     finally:
         for p in (temp_delta_path, temp_engram_path, final_delta_path):
             if p and os.path.exists(p):
                 try: os.unlink(p)
                 except Exception: pass
+
+
+def _commit_submission(prepared, request):
+    """Recheck live state, publish once, then update statistics and recovery data."""
+    delta_metadata = prepared.metadata
+    client_key, client_ip = delta_metadata["nodeKey"], delta_metadata["nodeIp"]
+    task_id = delta_metadata["taskId"]
+    local_steps, rank = delta_metadata["localSteps"], delta_metadata["rank"]
+    loss_float, cc_used = delta_metadata["loss"], delta_metadata["crossCheckUsed"]
+    delta_norm = delta_metadata.get("unclipped_norm", delta_metadata["delta_norm"])
+    final_delta_path = prepared.path
+    pool_for_completion = None
+    with pool_lock:
+        # The watchdog changes round state under shard_lock. Keep admission
+        # and publication together, then release it before recording the result.
+        with shard_lock:
+            if round_state.get("is_aggregating", False):
+                log.warning(f"🚫 {client_key}: round ended during upload; discarding")
+                return _duplicate_response("round_ended_during_upload", client_key)
+            _q = _check_submission_quota(client_key, client_ip)
+            if _q:
+                log.warning(f"🚫 {client_key} over quota ({_q}); discarded")
+                return _duplicate_response(_q, client_key)
+            # Expiry and round replacement can race the file write. Use the same
+            # pool lock as task cleanup and reject a replacement assignment.
+            task_meta = db["tasks"].get(task_id)
+            if task_meta is not prepared.task or task_meta.get("poolId") != prepared.pool_id:
+                raise HTTPException(404, "Task expired")
+            if task_meta.get("round") != round_state["current_round"]:
+                return _duplicate_response("stale_round", client_key)
+            pool_id = prepared.pool_id
+            pool = pools.get(pool_id) if pool_id else None
+            if not pool or pool["status"] != "training":
+                log.warning(f"🚫 {client_key}: pool {pool_id} missing/not training")
+                return _duplicate_response("pool_gone", client_key)
+
+            if client_key not in pool["clients"]:
+                log.warning(f"🚫 {client_key}: not a member of pool {pool_id} — rejecting submission")
+                return _duplicate_response("not_pool_member", client_key)
+
+            if client_key in pool["deltas"]:
+                log.warning(f"🚫 {client_key}: already submitted to {pool_id}")
+                return _duplicate_response("already_submitted", client_key)
+            reason = _ticket_rejection(client_key, task_id=task_id, ticket_id=delta_metadata["ticketId"])
+            if reason:
+                raise HTTPException(403, {"reason": reason})
+            _count_submission(client_key, client_ip, task_id)
+            pool["deltas"][client_key] = final_delta_path
+            prepared.published = True
+        pool.setdefault("submitted_at", {})[client_key] = time.time()
+        _persist_submission(pool, client_key, final_delta_path, delta_metadata,
+                            user_uuid=((get_current_user(request) or {}).get("uuid")))
+        client_pool_map.pop(client_key, None)
+        entry = round_state["participating_clients"].get(client_key)
+        if entry is None:
+            round_state["participating_clients"][client_key] = {
+                "joined": time.time(), "submitted": True, "ultimatum_sent": False, "poolId": pool_id}
+        else:
+            entry["submitted"] = True; entry["ultimatum_sent"] = False; entry["poolId"] = pool_id
+        n_sub = len(pool["deltas"]); n_need = len(pool["clients"])
+        log.info(f"📥 {client_key} → pool {pool_id} ({n_sub}/{n_need}, chunk={pool['chunk_idx']}, "
+                 f"norm={delta_norm:.2f}, cc={cc_used}, "
+                 f"tgt_opt={_norm_opt(task_meta.get('targetOptimizer'))}, "
+                 f"tokens={delta_metadata['tokensProcessed']:,})")
+        PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
+        if _maybe_complete_pool(pool): pool_for_completion = pool
+        client_last_submit[client_key] = time.time()
+    if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
+    with stats_lock:
+        global_stats["totalTokens"] += delta_metadata["tokensProcessed"]
+        global_stats["totalSteps"] += local_steps
+        if loss_float is not None and loss_float > 0:
+            global_stats["lastLoss"] = loss_float
+            global_stats["lossHistory"].append(loss_float)
+            global_stats["lossHistory"] = global_stats["lossHistory"][-100:]
+        lora_stats["total_submissions"] += 1
+        lora_stats["rank_distribution"][str(rank)] = lora_stats["rank_distribution"].get(str(rank), 0) + 1
+        lora_stats["last_update"] = datetime.now(timezone.utc).isoformat()
+    auth_user = get_current_user(request)
+    if auth_user:
+        with users_lock:
+            ur = users_db["users"].get(auth_user["uuid"])
+            if ur:
+                ur["stats"]["totalTokens"] = ur["stats"].get("totalTokens", 0) + delta_metadata["tokensProcessed"]
+                ur["stats"]["totalSteps"] = ur["stats"].get("totalSteps", 0) + local_steps
+                _credit_daily(ur["stats"], delta_metadata["tokensProcessed"], local_steps)
+                save_users_db()
+    with _commit_lock:
+        # The crash-recovery record only; the display files (status.json,
+        # leaderboard.json, public log) are debounced by the status writer, so a
+        # submission's latency no longer scales with the size of users.json.
+        save_global_state()
+    _mark_status_dirty()
+    return {"status": "success", "globalStep": weight_state.step, "normalized": delta_metadata["normalized"],
+        "round": round_state["current_round"], "loss": loss_float, "savedPath": final_delta_path}
 
 # ============ HARDENING HELPERS ============
 def _free_disk_bytes() -> int:
