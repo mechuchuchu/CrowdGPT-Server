@@ -6,12 +6,10 @@ Read the agent handoff in the sibling repository at
 `CrowdGPT/docs/HANDOFF.md` for the tested revisions, current
 verification results and first steps for the next change.
 
-**Phase 4 complete, 2026-12-19.** Client upload ownership is documented
-in `CrowdGPT/docs/TRANSPORT.md`. The server submission path and lock order
-are in `CrowdGPT-Server/docs/CODE_STRUCTURE.md`. The server checkpoints
-are `6aabe6c` (sessions), `bd53221` (validation and commit) and `290c826`
-(limit tests). Next is **Phase 5 in CrowdGPT**. Start with deterministic
-dataset fixtures before extracting `StreamingShardDataset`.
+**Phase 5 complete, 2026-12-19.** The client checkpoint is `4279684`.
+The client plan records each extraction and the CPU and CUDA comparisons.
+Next is **Phase 6 in CrowdGPT-Server**. Start with pool matching and rescue
+decisions. Keep state mutation and aggregation in place during that step.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -55,8 +53,8 @@ for repo in CrowdGPT CrowdGPT-Server; do
     git -C "$repo" diff --stat
     git -C "$repo" diff --cached --stat
 done
-git -C CrowdGPT merge-base --is-ancestor c587edc HEAD
-git -C CrowdGPT-Server merge-base --is-ancestor 290c826 HEAD
+git -C CrowdGPT merge-base --is-ancestor 4279684 HEAD
+git -C CrowdGPT-Server merge-base --is-ancestor 0c88073 HEAD
 ```
 
 An ancestry check exits with zero on success. If a revision is absent or
@@ -75,7 +73,7 @@ Git objects or a source backup as well.
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
 | 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
 | 4 | Separate task downloads, uploads, validation and commit | Complete through server submission validation |
-| 5 | Isolate client model, dataset, device placement and optimizers | Planned |
+| 5 | Isolate client model, dataset, device placement and optimizers | Complete through 5E |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |
 | 8 | Finish front ends, startup, packaging and compatibility checks | Planned |
@@ -340,6 +338,12 @@ python -m pytest -q tests
 ## Later server phases
 
 ### Phase 6 — matching and aggregation
+
+The isolated CPU baseline at `0c88073` passed 121 tests.
+
+```bash
+python -m pytest -q tests/test_{pool_policy,pool_rescue,pool_stability_and_matchmaking,throughput_step_budget,xpu_pooling}.py
+```
 
 Move matching and rescue policy before moving the pool lifecycle. Retain
 `pool_policy.py` as the source of overflow decisions. Move queue draining
