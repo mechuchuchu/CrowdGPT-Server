@@ -60,6 +60,22 @@ finite values and applies row limits before committing the delta.
 
 ## State and concurrency
 
+[CoordinatorRuntime](../coordinator/runtime.py) constructs the six owners
+once at server initialization. Importing the module starts no services.
+
+[UploadState](../coordinator/state/uploads.py) holds active sessions,
+poll results and two separate semaphores. A background worker reserves
+an assembly slot before spawning and can wait for a processing slot.
+Sync and async finalizers claim the same session under `uploads_lock`
+before checking any files. A failed attempt reopens the session. The
+async worker publishes its outcome under the same lock as the transition.
+Keep hashing, persistence and directory removal outside the lock.
+
+Chunk writers use separate temporary paths and check session state again
+before renaming. Cleanup skips writers, finalizers and their assembled
+files. Startup discards partial files. Completed results can still be
+replayed from the orchestrator by the original client.
+
 [TaskState](../coordinator/state/tasks.py) holds the task database,
 round fields and tickets. Activation and restart use the same task
 builder. A client can have an earlier upload in flight when it receives
@@ -75,8 +91,8 @@ The server still selects eligible pools, persists transitions and starts
 completion workers.
 
 [DeltaPins](../coordinator/state/aggregation.py) owns reference counts for
-queued and running delta files. The server creates one instance after
-`pool_lock` and shares it across restart recovery, online completion and
+queued and running delta files. The runtime shares one instance
+across restart recovery, online completion and
 the round watchdog. The caller holds the lock when protecting or releasing
 a batch. Cleanup snapshots protected paths under that lock and scans files
 afterwards. Releasing the last reference restores the normal age rules.
@@ -114,7 +130,7 @@ Run from an isolated checkout. Importing `server.py` can create local state.
 python -m pytest -q tests/test_coordinator_config.py tests/test_gpu_name_classes.py tests/test_xpu_pooling.py tests/test_pool_hardware_breakdown.py
 python -m pytest -q tests/test_pool_stability_and_matchmaking.py tests/test_ram_budget_and_leaks.py tests/test_reload_checkpoint.py
 python -m pytest -q tests/test_weight_codecs.py tests/test_engram_q4_and_guardrails.py
-python -m pytest -q tests/test_upload_to_aggregation.py tests/test_aggregation_v2.py tests/test_sparse_delta.py tests/test_agg_queue_persistence.py
+python -m pytest -q tests/test_upload_state.py tests/test_upload_to_aggregation.py tests/test_aggregation_v2.py tests/test_sparse_delta.py tests/test_agg_queue_persistence.py
 ```
 
 See [deployment](DEPLOYMENT.md) and [sparse delta storage](SPARSE_DELTAS.md)

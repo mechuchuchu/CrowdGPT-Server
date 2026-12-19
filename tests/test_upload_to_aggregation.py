@@ -414,7 +414,6 @@ class UploadToAggregationTest(unittest.TestCase):
         def fake_finalize(request, data, uid, slot_wait_s=None, claimed=False):
             calls["n"] += 1
             if calls["n"] == 1:
-                server._active_uploads[uid]["status"] = "open"  # _finalize_upload's finally does this
                 raise server.HTTPException(status_code=503, detail="Server busy")
             return {"status": "success", "fake": True}
         saved = (server.get_client_key, server._finalize_upload)

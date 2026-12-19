@@ -2,10 +2,10 @@
 
 ## Resume here
 
-**Checkpoint after Phase 3D, 2026-12-19.** Next is **Phase 3E in
-CrowdGPT-Server**. Trace upload sessions, finalization and cleanup.
-Keep the client unchanged as the compatibility reference during server
-state extraction.
+**Checkpoint after Phase 3E, 2026-12-19.** Server state extraction is
+complete. Next is **Phase 4A in CrowdGPT**. Record task download and upload
+behavior before moving transport code. Keep the server submission path
+as the compatibility reference for these tests.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -67,8 +67,8 @@ Git objects or a source backup as well.
 | 0 | Establish baseline tests and wire comparisons | Initial checks done. Expand fixtures with each extraction. |
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
-| 3 | Give server state explicit owners and preserve synchronization | 3D complete, 3E next |
-| 4 | Separate task downloads, uploads, validation and commit | Planned |
+| 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
+| 4 | Separate task downloads, uploads, validation and commit | 4A next |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |
@@ -255,11 +255,25 @@ python tools/sparse_budget.py
 
 ## Phase 3E — upload state and runtime assembly
 
-Trace `_active_uploads`, `_FINALIZE_RESULTS`, `uploads_lock`, slot limits
-and cleanup across synchronous and asynchronous finalize. Cover concurrent
-finalize, cancellation, retry, expiry and restart before moving session
-state to `state/uploads.py`. Assemble the owners once in `runtime.py`.
-Keep the HTTP and submission pipeline extraction for Phase 4.
+`coordinator/runtime.py` assembles all six state owners once per process.
+`coordinator/state/uploads.py` owns sessions, poll results, locking and
+independent processing and background permits. The entry point decreased
+from 10,479 to 10,391 lines. HTTP handlers and payload processing remain
+in `server.py` for Phase 4.
+
+Three regressions reproduced before extraction. Cleanup could remove
+active files based on age, missing chunks left async retries stuck and
+concurrent object finalizers could both start verification. Tests now
+cover these cases, interrupted chunks, worker startup failure, overlapping
+retries, result expiry and owner-scoped SQLite replay after restart.
+Startup drops unfinished local files. It does not resume partial uploads.
+
+The isolated CPU suite passed 644 tests and 10 subtests. One test skipped
+because the optional sidecar helper `pack_flat` was unavailable.
+
+```bash
+python -m pytest -q tests/test_{upload_state,upload_to_aggregation,event_loop_blocking,restart_drill,orchestrator_modules}.py
+```
 
 ### Ordering that must survive every slice
 
