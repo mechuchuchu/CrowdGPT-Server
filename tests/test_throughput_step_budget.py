@@ -11,6 +11,7 @@ These run the real `_activate_pool` from server.py (extracted with ast, side eff
 """
 
 import ast
+from coordinator.state.tasks import TaskState
 import logging
 import math
 import threading
@@ -76,6 +77,7 @@ def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CP
         "db": {"tasks": {}}, "current_data_shard": {}, "_persist_pool_activated": lambda pool: None,
         "PUB": _Pub(),
     }
+    ns["_tasks"] = TaskState(ns["db"], ns["round_state"])
     body = []
     for node in TREE.body:
         if isinstance(node, ast.FunctionDef) and node.name in NAMES:

@@ -60,6 +60,20 @@ finite values and applies row limits before committing the delta.
 
 ## State and concurrency
 
+[TaskState](../coordinator/state/tasks.py) holds the task database,
+round fields and tickets. Activation and restart use the same task
+builder. A client can have an earlier upload in flight when it receives
+another task, so the cache also indexes tickets by client and task.
+The server holds `shard_lock` for ticket cache changes.
+
+[PoolState](../coordinator/state/pools.py) holds pool membership, client
+assignments, waiters and the round-ready list. Rescue moves the client
+and clears its waiter under `pool_lock`. Recovery, expiry and full reset
+take `pool_lock` before `shard_lock`. Keep top-level mappings and lists
+alive across reset because existing handlers reference them directly.
+The server still selects eligible pools, persists transitions and starts
+completion workers.
+
 [DeltaPins](../coordinator/state/aggregation.py) owns reference counts for
 queued and running delta files. The server creates one instance after
 `pool_lock` and shares it across restart recovery, online completion and

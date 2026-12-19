@@ -2,6 +2,7 @@
 that was delivered (rescue seat)."""
 
 import ast
+from coordinator.state.pools import PoolState
 from coordinator import hardware
 import json
 import logging
@@ -20,6 +21,8 @@ LOG.addHandler(logging.NullHandler())
 
 
 def _load(names, ns):
+    if "_take_rescue_seat" in names:
+        ns["_pool_state"] = PoolState(ns["pools"], ns["client_pool_map"], waiters=ns.setdefault("_WAITERS", {}))
     body = []
     for node in TREE.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
@@ -310,9 +313,11 @@ class TakeSeatTests(unittest.TestCase):
 
     def test_releases_existing_solo_pool(self):
         p2 = {"pool_id": "p2", "status": "forming", "round": 7, "clients": [C], "deltas": {}}
+        self.ns["_WAITERS"][C] = {"since": self.now}
         self.ns["pools"]["p2"] = p2
         self.ns["client_pool_map"][C] = "p2"
         self.assertIs(self._take(existing_solo=p2), self.p1)
+        self.assertNotIn(C, self.ns["_WAITERS"])
         self.assertNotIn("p2", self.ns["pools"])
         self.assertEqual(self.ns["client_pool_map"][C], "p1")
 

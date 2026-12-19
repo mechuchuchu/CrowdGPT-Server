@@ -2,10 +2,10 @@
 
 ## Resume here
 
-**Checkpoint after Phase 3B, 2026-12-19.** Next is **Phase 3C in
-CrowdGPT-Server**. Trace task, pool and round membership before moving
-state. Keep the client unchanged as the compatibility reference during
-server state extraction.
+**Checkpoint after Phase 3C, 2026-12-19.** Next is **Phase 3D in
+CrowdGPT-Server**. Trace weight publication and snapshot lifetimes.
+Keep the client unchanged as the compatibility reference during server
+state extraction.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -67,7 +67,7 @@ Git objects or a source backup as well.
 | 0 | Establish baseline tests and wire comparisons | Initial checks done. Expand fixtures with each extraction. |
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
-| 3 | Give server state explicit owners and preserve synchronization | 3B complete, 3C next |
+| 3 | Give server state explicit owners and preserve synchronization | 3C complete, 3D next |
 | 4 | Separate task downloads, uploads, validation and commit | Planned |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
@@ -189,21 +189,49 @@ production recovery was performed.
 python -m pytest -q tests/test_online_aggregation_queue.py tests/test_agg_queue_persistence.py tests/test_delta_pins.py tests/test_online_cleanup_and_wte_momentum.py tests/test_pool_lag.py tests/test_pool_times.py tests/test_event_loop_blocking.py tests/test_restart_drill.py
 ```
 
-## Phase 3C–3E — remaining state ownership
+## Phase 3C — task and pool state
+
+Starting at server `ee1b8ca` and client `8f5c73c`, the server entry point
+went from 10,639 to 10,546 lines. `TaskState` owns task metadata, both
+ticket indexes and the round dictionary. `PoolState` owns the pools, ready
+list, assignments and waiters. Existing handlers keep aliases to these
+collections. Tests that compile handlers with AST must inject owners
+backed by the same collections. The watchdog, queue, matching policy,
+SQLite adapter and HTTP handlers stay in the server.
+
+Two SQLite tests reproduced invalid ticket restoration before extraction.
+Recovery now populates the in-memory ticket indexes only for outstanding
+assignments and retains ticket expiry. Cleanup removes expired tasks and
+their paired tickets, preserves newer assignments and schedules completion
+outside the locks when deltas exist. A full in-memory reset clears waiters,
+tasks and both ticket caches and keeps the configured duration. This slice
+does not change SQLite schema, historical round numbering or the wire format.
+
+The full CPU suite passed 624 tests with seven warnings. The optional
+`pack_flat` helper was unavailable, so one test skipped.
+The final focused CPU snapshot passed 188 tests, including the restart
+drill, upload path and three standalone boundary tests. The full suite
+started before those three tests and the change to update the round
+dictionary without briefly clearing its keys. No live GPU training or
+production restart was performed.
+
+```bash
+python -m pytest -q tests/test_{task_state,round_restore,pool_and_reset_state,pool_rescue,state_safety,throughput_step_budget,online_cleanup_and_wte_momentum,agg_queue_persistence,pool_stability_and_matchmaking,restart_drill,upload_to_aggregation}.py
+```
+
+## Phase 3D–3E — remaining state ownership
 
 | Slice | Proposed owner | Dependencies and acceptance checks |
 | --- | --- | --- |
-| 3C | `state/tasks.py`, `state/pools.py` | Trace `db`, `round_state`, `pools`, `ready_pools`, `client_pool_map` and waiters. Test membership, expiry, rescue, round reset and restored tickets. |
 | 3D | `state/weights.py` | Track global weights, Engram weights, step and snapshot references. A held snapshot must remain readable across publication and eviction. Avoid tensor copies. |
 | 3E | `state/uploads.py`, `runtime.py` | Group session state with its existing synchronization and assemble the owners once. Verify concurrent finalize, cancellation, cleanup and restart. |
 
-### Start Phase 3C
+### Start Phase 3D
 
-Trace writers and resets of `db["tasks"]`, `round_state`, `pools`,
-`ready_pools`, `client_pool_map` and `_WAITERS`. Check which tests replace
-these mappings. Start with a membership invariant across task expiry and
-ticket restoration, then cover rescue and round reset before moving state.
-Keep queue persistence and the round watchdog separate.
+Begin with the snapshot cases in `tests/test_pool_stability_and_matchmaking.py`.
+Trace `_snapshot_acquire`, `_snapshot_release`, `_publish_weight_snapshot`
+and eviction on disk and in memory. Hold a reader across publication,
+verify its original bytes and check deletion after the final release.
 
 ### Ordering that must survive every slice
 

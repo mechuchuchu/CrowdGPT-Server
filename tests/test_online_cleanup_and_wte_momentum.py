@@ -31,6 +31,8 @@ TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+from coordinator.state.pools import PoolState
+from coordinator.state.tasks import TaskState
 from coordinator.state.aggregation import DeltaPins, OnlineAggregationQueue
 import outer_step  # noqa: E402
 
@@ -125,6 +127,8 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "_disk_report": lambda: "ok",
             "_trim_heap": lambda: 0.0,
         }
+        ns["_tasks"] = TaskState(ns["db"], ns["round_state"])
+        ns["_pool_state"] = PoolState(ns["pools"], ready_pools=ns["ready_pools"], waiters=ns["_WAITERS"])
         return _load_server_funcs(
             ("_protect_agg_deltas", "_release_agg_deltas", "_sweep_orphans", "_cleanup_tick"),
             ns,

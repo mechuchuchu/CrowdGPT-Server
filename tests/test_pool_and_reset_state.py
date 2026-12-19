@@ -158,3 +158,38 @@ class BanFreesPoolSeatTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_admin_reset_clears_round_indexes_in_place_and_preserves_duration():
+    from coordinator.state.pools import PoolState
+    from coordinator.state.tasks import TaskState
+
+    tasks, pools = TaskState(), PoolState()
+    tasks.reset(10, 7)
+    tasks.round_state.update(round_duration_hours=3, force_end_at=11, aggregations_this_round=4)
+    indexes = [tasks.db["tasks"], tasks.task_tickets, tasks.tickets_by_task,
+               pools.pools, pools.client_pool_map, pools.waiters]
+    tasks.round_state["participating_clients"]["a"] = {}
+    for index in indexes:
+        index["a"] = {}
+    pools.ready_pools.append({})
+    ready = pools.ready_pools
+    noop = lambda *args, **kwargs: None
+    ns = _load(("admin_reset_run",), {
+        "_pool_state": pools, "_tasks": tasks, "Request": object, "time": time,
+        "_admin_ok": lambda s: True, "_admin_secret": noop, "_reset_weights_to_init": noop,
+        "pool_lock": threading.Lock(), "shard_lock": threading.Lock(), "round_state": tasks.round_state,
+        "_persist_round_state": noop, "save_latest_checkpoint": noop, "update_and_save_status": noop,
+        "log": SimpleNamespace(warning=noop), "global_step": 0, "users_db": {},
+    })
+    ns["admin_reset_run"](dataset=0, pools_and_round=0)
+    assert all(indexes) and ready
+    ns["admin_reset_run"](dataset=0)
+    assert not ready and ready is pools.ready_pools
+    assert not any(indexes)
+    assert ns["round_state"] is tasks.round_state
+    assert tasks.round_state["current_round"] == 1
+    assert tasks.round_state["round_duration_hours"] == 3
+    assert not tasks.round_state["participating_clients"]
+    assert tasks.round_state["aggregations_this_round"] == 0
+    assert tasks.round_state["force_end_at"] is None

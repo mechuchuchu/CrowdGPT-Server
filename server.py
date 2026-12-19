@@ -163,6 +163,8 @@ from coordinator.config import (
     load_matchmaking, load_pool_bf16,
 )
 from coordinator.state.aggregation import DeltaPins, OnlineAggregationQueue
+from coordinator.state.tasks import TaskState
+from coordinator.state.pools import PoolState
 from coordinator.hardware import (
     _force_fp32_arch, _gpu_arch_class, _gpu_card_class, _infer_compute_cap,
     _infer_xpu_family, _pool_hardware_breakdown,
@@ -1446,7 +1448,16 @@ def _pool_contains_same_actor(pool: dict, client_key: str) -> bool:
     return False
 
 # ============ GLOBAL STATE ============
-db = {"tasks": {}, "pendingSubmissions": {}, "shardMeta": {}}
+_tasks = TaskState()
+_tasks.reset(time.time())
+_pool_state = PoolState()
+# Stable aliases for the handlers that still use the original mapping names.
+db = _tasks.db
+round_state = _tasks.round_state
+task_tickets = _tasks.task_tickets
+pools = _pool_state.pools
+ready_pools = _pool_state.ready_pools
+client_pool_map = _pool_state.client_pool_map
 active_clients: Dict[str, float] = {}
 blacklisted_subnets: Dict[str, float] = {}
 byzantine_flag_counts: Dict[str, int] = {}
@@ -1482,10 +1493,6 @@ data_position = {"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
 current_data_shard = {"chunkIdx": 0, "assignedClients": [], "shardId": None,
     "createdAt": None, "round": None, "consumed": False}
 dataset_stats = {"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None}
-
-round_state = {"current_round": 1, "round_start_time": time.time(), "round_duration_hours": 4.0,
-    "participating_clients": {}, "aggregations_this_round": 0,
-    "last_aggregation_time": 0, "pending_deltas": [], "is_aggregating": False, "force_end_at": None}
 
 # ============ DURABLE STATE ADAPTER (P1.1) ============
 # The HTTP layer keeps its fast in-memory view.  Every mutation that matters
@@ -1611,32 +1618,14 @@ def _clear_pending_deltas() -> None:
     for f in DELTA_TEMP_DIR.glob("*.bin"):
         if str(f) not in protected: f.unlink()
 
-def _ticket_key(client_key: str, task_id: str) -> str:
-    return f"{client_key}|{task_id}"
-
 def _remember_ticket(client_key: str, task_id: str, ticket) -> None:
-    """Keep the ticket that was issued for this (client, task) pair."""
-    if ticket is None: return
-    with shard_lock:
-        tickets_by_task[_ticket_key(client_key, task_id)] = ticket
-        if len(tickets_by_task) > 5000:
-            now = time.time()
-            for k, v in list(tickets_by_task.items()):
-                if getattr(v, "expires_at", 0) < now: tickets_by_task.pop(k, None)
-            if len(tickets_by_task) > 5000:
-                for k, _ in sorted(tickets_by_task.items(),
-                                   key=lambda kv: getattr(kv[1], "expires_at", 0))[:1000]:
-                    tickets_by_task.pop(k, None)
+    if ticket is not None:
+        with shard_lock:
+            _tasks.remember(client_key, task_id, ticket, time.time())
 
 def _ticket_for_task(client_key: str, task_id: str):
-    """The ticket this client was given for this exact task, if it is still valid."""
-    if not task_id: return None
-    t = tickets_by_task.get(_ticket_key(client_key, task_id))
-    if t is None: return None
-    if getattr(t, "expires_at", 0) < time.time():
-        tickets_by_task.pop(_ticket_key(client_key, task_id), None)
-        return None
-    return t
+    with shard_lock:
+        return _tasks.ticket_for(client_key, task_id, time.time())
 
 def _persist_ticket(client_key: str, task_id: str, pool: Optional[dict] = None):
     if ORCH is None: return None
@@ -1794,60 +1783,16 @@ def _restore_orchestrator_state() -> bool:
         for sub in submissions:
             if sub.pool_id and sub.delta_path and os.path.exists(sub.delta_path):
                 by_pool.setdefault(sub.pool_id, {})[sub.client_key] = sub.delta_path
-        with pool_lock:
-            pools.clear(); client_pool_map.clear(); ready_pools.clear()
+        with pool_lock, shard_lock:
+            _pool_state.clear()
+            _tasks.restore_round(rnd)
+            now = time.time()
             for pv in pools_view:
-                _restored_lr = pv.target_lr if pv.target_lr is not None else LEGACY_CLIENT_LR
-                _restored_warmup = int(pv.target_warmup_steps) if pv.target_warmup_steps is not None else 0
-                p = {
-                    "pool_id": pv.pool_id, "clients": list(pv.clients),
-                    "hardware_sig": tuple(pv.hardware_sig), "status": pv.status,
-                    "created_at": pv.created_at, "last_activity": pv.last_activity,
-                    "chunk_idx": pv.chunk_idx, "task_id": pv.task_id,
-                    "target_seed": pv.target_seed, "target_autocast": pv.target_autocast,
-                    "target_optimizer": pv.target_optimizer, "target_steps": pv.target_steps,
-                    "target_lr": _restored_lr,
-                    "target_warmup_steps": _restored_warmup,
-                    "base_step": pv.base_step, "weight_step": pv.weight_step,
-                    "restored": True,
-                    "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
-                    "power": pv.power,
-                }
-                if pv.activated_at: p["activated_at"] = pv.activated_at
-                pools[pv.pool_id] = p
-                for c in pv.clients:
-                    # Nobody could poll while the server was down. Count the silence from now, or
-                    # the first cleanup pass evicts every member.
-                    active_clients[c] = time.time()
-                    if c not in p["deltas"]: client_pool_map[c] = pv.pool_id
+                pool = _pool_state.restore(pv, by_pool.get(pv.pool_id, {}), active_clients,
+                                           now, LEGACY_CLIENT_LR)
                 if pv.task_id:
-                    db["tasks"][pv.task_id] = {
-                        "poolId": pv.pool_id, "shardId": pv.pool_id,
-                        "chunkIdx": pv.chunk_idx, "round": pv.round,
-                        "createdAt": int(pv.created_at * 1000), "poolClients": list(pv.clients),
-                        "targetSeed": pv.target_seed,
-                        "targetLocalSteps": pv.target_steps or CROSS_CHECK["TARGET_LOCAL_STEPS"],
-                        "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
-                        "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
-                        "targetAutocast": pv.target_autocast or CROSS_CHECK["TARGET_AUTOCAST"],
-                        "targetOptimizer": pv.target_optimizer or CROSS_CHECK["TARGET_OPTIMIZER"],
-                        "targetLr": _restored_lr,
-                        "targetWarmupSteps": _restored_warmup,
-                        "baseStep": pv.base_step,
-                    }
-        with shard_lock:
-            task_tickets.clear()
-            for client_key, t in tickets.items():
-                if t.round == rnd.round and not t.consumed and t.expires_at > time.time():
-                    task_tickets[client_key] = {"taskId": t.task_id, "createdAt": t.created_at,
-                                                "round": t.round}
-            round_state["current_round"] = rnd.round
-            round_state["round_start_time"] = rnd.started_at
-            round_state["round_duration_hours"] = rnd.duration_hours
-            round_state["last_aggregation_time"] = rnd.last_aggregation_at
-            round_state["force_end_at"] = rnd.force_end_at
-            round_state["participating_clients"] = dict(rnd.participating)
-            round_state["is_aggregating"] = False
+                    _tasks.register(pool, CROSS_CHECK, pv.created_at)
+            _tasks.restore_tickets(tickets, client_pool_map, now)
         log.info(f"🗄️ Restored round {rnd.round}: {len(pools_view)} pool(s), "
                  f"{len(task_tickets)} live ticket(s), {len(submissions)} submission record(s)")
         return True
@@ -1965,7 +1910,7 @@ MATCHMAKING = load_matchmaking()
 # Peers currently waiting for a task, with the moment they started waiting. The
 # server stamps this itself: a client cannot claim to have been starved, so the
 # rescue seat cannot be requested by asking nicely.
-_WAITERS: dict = {}
+_WAITERS = _pool_state.waiters
 
 
 def _mark_waiting(client_key: str, hw_sig) -> None:
@@ -2105,12 +2050,6 @@ def _starved_peer_waiting(pool) -> bool:
 def _cohort_seed(shard_id: str) -> int:
     return int(hashlib.sha256(f"crowdgpt_cohort:{shard_id}".encode()).hexdigest()[:8], 16) % (2**31)
 
-task_tickets: Dict[str, dict] = {}
-# The admission store keeps one ticket per client_key, so the next /fl/task replaces the
-# ticket of a task whose delta is still uploading and its finalize answers 403
-# ticket_task_mismatch.  Keep the last ticket per task as well, for the length of one
-# upload, so a legitimate in-flight submission still validates.
-tickets_by_task: Dict[str, object] = {}
 submit_counts_client: Dict[tuple, int] = {}
 submit_counts_subnet: Dict[tuple, int] = {}
 client_last_submit: Dict[str, float] = {}
@@ -2212,9 +2151,6 @@ def _wait_no_serving(timeout_s: float = 30.0) -> None:
                     f"after {timeout_s:.0f}s")
 _cross_check_lock = threading.Lock()
 
-pools: Dict[str, dict] = {}
-client_pool_map: Dict[str, str] = {}
-ready_pools: List[dict] = []
 pool_lock = threading.RLock()
 _online_agg_queue = OnlineAggregationQueue()
 _delta_pins = DeltaPins()  # Shared by online and round aggregation under pool_lock.
@@ -3476,18 +3412,7 @@ def _activate_pool(pool: dict):
              f"targetOptimizer={pool_optimizer}; targetLr={pool_lr:g}; warmup={pool_warmup}")
     pool.update({"status": "training", "chunk_idx": chunk_idx, "task_id": task_id,
         "target_seed": target_seed, "activated_at": time.time(), "target_steps": target_steps})
-    db["tasks"][task_id] = {
-        "poolId": pool_id, "shardId": pool_id, "chunkIdx": chunk_idx,
-        "round": round_state["current_round"], "createdAt": int(time.time() * 1000),
-        "poolClients": list(pool["clients"]), "targetSeed": target_seed,
-        "targetLocalSteps": target_steps, "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
-        "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
-        "targetAutocast": pool_autocast,
-        "targetOptimizer": pool_optimizer,
-        "targetLr": pool_lr,
-        "targetWarmupSteps": pool_warmup,
-        **({"baseStep": int(_gs)} if _gs is not None else {}),
-    }
+    _tasks.register(pool, CROSS_CHECK, time.time())
     with shard_lock:
         current_data_shard.update({"chunkIdx": chunk_idx, "shardId": pool_id,
             "assignedClients": list(pool["clients"]), "createdAt": int(time.time() * 1000),
@@ -3701,9 +3626,9 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
 
     If no candidates and no solo pool → create a new pool from hw_sig."""
     hw_sig = _hw_signature(client_key)
-    _mark_waiting(client_key, hw_sig)
     my_cc = _compute_cap_for(client_key)
     with pool_lock:
+        _mark_waiting(client_key, hw_sig)
         pid = client_pool_map.get(client_key)
         existing_solo = None
         if pid:
@@ -4376,18 +4301,10 @@ def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[di
                    key=lambda p: p["rescue"]["opened_at"])
     pool = next((p for p in seats if _rescue_seat_fits(p, client_key, hw_sig, now)), None)
     if pool is None: return None
-    if existing_solo is not None and existing_solo is not pool:
-        try: existing_solo["clients"].remove(client_key)
-        except ValueError: pass
-        if not existing_solo["clients"]:
-            pools.pop(existing_solo["pool_id"], None)
-            _persist_pool_removed(existing_solo["pool_id"])
-    pool["clients"].append(client_key)
-    pool["last_activity"] = now
-    client_pool_map[client_key] = pool["pool_id"]
-    pool["rescue"].update(open=False, by=client_key, taken_at=now)
+    removed = _pool_state.take_rescue_seat(pool, client_key, existing_solo, now)
+    if removed is not None:
+        _persist_pool_removed(removed)
     _persist_pool_join(pool, client_key)
-    _clear_waiting(client_key)
     PUB.event("pool_rescue", pool=pool["pool_id"], state="taken", reason=pool["rescue"]["reason"])
     log.info(f"🛟 {client_key}: takes the rescue seat in pool {pool['pool_id']} "
              f"({(pool['rescue']['deadline'] - now) / 60:.0f} min left, "
@@ -5872,7 +5789,7 @@ def cleanup_loop():
             log.exception("cleanup loop error; retrying next interval")
 
 def _cleanup_tick():
-    now = time.time(); now_ms = int(now * 1000)
+    now = time.time()
     # prune auth rate-limit buckets so memory stays bounded
     with _auth_rate_lock:
         for bucket in (_register_attempts, _login_attempts, _reset_requests, _reset_attempts):
@@ -5882,8 +5799,6 @@ def _cleanup_tick():
                     del bucket[k]
     for key in list(active_clients.keys()):
         if now - active_clients[key] > FL_CONFIG["IP_TIMEOUT_S"]: del active_clients[key]
-    for key in list(_WAITERS.keys()):
-        if key not in active_clients: _WAITERS.pop(key, None)
     for k in list(client_hardware.keys()):
         hw_ls = client_hardware[k].get("last_seen", 0) if isinstance(client_hardware[k], dict) else 0
         if now - hw_ls > 24 * 3600: del client_hardware[k]
@@ -5895,17 +5810,16 @@ def _cleanup_tick():
         if banned_client_keys[k] and banned_client_keys[k] < now: del banned_client_keys[k]
     for k, ban in list(banned_users.items()):
         if ban.get("until") and ban["until"] < now: banned_users.pop(k, None)
-    task_timeout_ms = 72 * 60 * 60 * 1000
-    expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
-    _tbt = globals().get("tickets_by_task")
-    for tid in expired_tasks:
-        db["tasks"].pop(tid, None)
-        if isinstance(_tbt, dict): _tbt.pop(tid, None)
-    _tt = globals().get("task_tickets")
-    if isinstance(_tt, dict):
-        for k in list(_tt.keys()):
-            if now - (_tt[k].get("createdAt", now) if isinstance(_tt[k], dict) else now) > 72 * 3600:
-                _tt.pop(k, None)
+    with pool_lock:
+        for key in list(_WAITERS):
+            if key not in active_clients: _WAITERS.pop(key, None)
+        with shard_lock:
+            expired_tasks, stale_shards = _tasks.expire(now, FL_CONFIG["SHARD_TIMEOUT_S"])
+            removed, completing = _pool_state.expire_tasks(expired_tasks)
+        for pid in removed:
+            _persist_pool_removed(pid)
+    for pool in completing:
+        _spawn_pool_completion(pool)
     _ss = globals().get("_STREAM_STEP")
     if isinstance(_ss, dict):
         for k in list(_ss.keys()):
@@ -5921,9 +5835,6 @@ def _cleanup_tick():
                 for k in list(_sc.keys()):
                     if isinstance(k, tuple) and len(k) >= 2 and isinstance(k[1], int) and k[1] < _cur_round - 2:
                         _sc.pop(k, None)
-    stale_shards = [sid for sid, meta in list(db["shardMeta"].items()) if now_ms - meta.get("createdAt", 0) > FL_CONFIG["SHARD_TIMEOUT_S"] * 1000]
-    for sid in stale_shards:
-        db["shardMeta"].pop(sid, None); db["pendingSubmissions"].pop(sid, None)
     # A stored delta whose pool died is never referenced again: an exception between the apply
     # and its `finally`, an admin dissolve, a crash. Those were kept for 5 h regardless, which is
     # how `pending_deltas` reached 27 GB. Anything no live pool references goes after 30 min.
@@ -5949,7 +5860,7 @@ def _cleanup_tick():
     try: _pool_cleanup_tick()
     except Exception as e: log.error(f"pool cleanup error: {e}")
     if expired_tasks or stale_shards:
-        log.info(f"🧹 GC: cleaned {len(expired_tasks)} tasks + {len(stale_shards)} shards")
+        log.info(f"🧹 GC: cleaned {len(expired_tasks)} tasks + {stale_shards} shards")
     gc.collect(); _trim_heap()
 
 def _bg_hf_upload_and_status():
@@ -9882,7 +9793,7 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
     live pools/round. Users, tokens and the leaderboard are NOT touched. HF push is off by default."""
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     cleared = ["weights", "step", "tokens", "contributions", "loss_state"]
-    with shard_lock:
+    with pool_lock, shard_lock:
         if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
         _wl = globals().get("weights_lock")
         if _wl is not None: _wl.acquire()
@@ -9898,11 +9809,8 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
             except Exception as e: log.warning(f"save_dataset_state: {e}")
             cleared.append("dataset_position")
         if pools_and_round:
-            with pool_lock:
-                pools.clear(); client_pool_map.clear(); ready_pools.clear()
-            task_tickets.clear()
-            round_state.update({"current_round": 1, "round_start_time": time.time(),
-                                "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
+            _pool_state.clear()
+            _tasks.reset(time.time())
             cleared.append("pools_and_round")
     try: _persist_round_state("open")
     except Exception: pass
@@ -10517,12 +10425,11 @@ async def startup():
     if restored:
         _persist_round_state()
     if not restored:
-        with pool_lock:
-            pools.clear(); client_pool_map.clear(); ready_pools.clear()
-        round_state["round_start_time"] = time.time()
         last = ORCH.scheduling.load_round() if ORCH is not None else None
         # Never reuse a round number: records and receipts are keyed by round.
-        round_state["current_round"] = max(global_step + 1, (last.round + 1) if last else 0)
+        with pool_lock, shard_lock:
+            _pool_state.clear()
+            _tasks.reset(time.time(), max(global_step + 1, (last.round + 1) if last else 0))
         _persist_round_state()
     requeued = _restore_agg_queue()
     try:

@@ -21,6 +21,8 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+from coordinator.state.pools import PoolState
+from coordinator.state.tasks import TaskState
 from coordinator.state.aggregation import DeltaPins
 import numpy as np
 
@@ -127,7 +129,7 @@ class _DeltaDir:
 class CleanupTest(unittest.TestCase):
     def _ns(self):
         noop = lambda *a, **k: None  # noqa: E731
-        return _load(("cleanup_loop", "_cleanup_tick"), {
+        ns = _load(("cleanup_loop", "_cleanup_tick"), {
             "time": time, "_trim_heap": noop, "gc": type("G", (), {"collect": staticmethod(noop)}),
             "log": logging.getLogger("test"), "_auth_rate_lock": threading.Lock(),
             "_register_attempts": {}, "_login_attempts": {}, "_reset_requests": {}, "_reset_attempts": {},
@@ -141,6 +143,38 @@ class CleanupTest(unittest.TestCase):
             # _cleanup_tick sweeps orphans under pool_lock against live pools/deltas
             "pool_lock": threading.Lock(), "pools": {}, "ready_pools": [], "_delta_pins": DeltaPins(),
         })
+
+        ns["shard_lock"] = threading.RLock()
+        ns["_tasks"] = TaskState(ns["db"])
+        ns["_pool_state"] = PoolState(ns["pools"], ready_pools=ns["ready_pools"], waiters=ns["_WAITERS"])
+        return ns
+
+    def test_expiry_preserves_new_assignment_and_finishes_submitted_work(self):
+        from types import SimpleNamespace
+        ns = self._ns()
+        tasks, pools = ns["_tasks"], ns["_pool_state"]
+        completed, removed = [], []
+        ns.update(_spawn_pool_completion=completed.append, _persist_pool_removed=removed.append)
+        now = time.time()
+        for pid in ("empty", "partial"):
+            tasks.db["tasks"][pid] = {"poolId": pid, "createdAt": 0}
+            pools.pools[pid] = {"status": "training", "task_id": pid, "clients": [pid, "moved"],
+                                "deltas": {} if pid == "empty" else {"moved": "path"}}
+            pools.client_pool_map[pid] = pid
+        pools.client_pool_map["moved"] = "new"
+        tasks.db["tasks"]["new"] = {"createdAt": int(now * 1000)}
+        ticket = SimpleNamespace(expires_at=now + 100)
+        for tid in ("empty", "partial", "new"):
+            tasks.remember("moved", tid, ticket, now)
+        tasks.task_tickets.update(empty={"taskId": "empty"}, moved={"taskId": "new"})
+        ns["_cleanup_tick"]()
+        self.assertEqual(removed, ["empty"])
+        self.assertEqual(completed, [pools.pools["partial"]])
+        self.assertEqual(completed[0]["status"], "completing")
+        self.assertEqual(pools.client_pool_map, {"moved": "new"})
+        self.assertEqual(set(tasks.db["tasks"]), {"new"})
+        self.assertEqual(set(tasks.task_tickets), {"moved"})
+        self.assertEqual(set(tasks.tickets_by_task), {("moved", "new")})
 
     def test_tick_survives_delta_file_vanishing_and_expires_bans(self):
         ns = self._ns()

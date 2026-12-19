@@ -19,8 +19,10 @@ sys.path.insert(0, str(ROOT))
 
 from orchestrator import Orchestrator  # noqa: E402
 
+from coordinator.state.pools import PoolState
+from coordinator.state.tasks import TaskState
 TREE = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
-FUNCS = ("_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
+FUNCS = ("_ticket_for_task", "_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
          "_persist_pool_weight_step", "_persist_pool_removed", "_persist_submission",
          "_restore_orchestrator_state", "_build_task_payload", "_maybe_complete_pool", "_pool_cleanup_tick",
          "_task_alive_for", "_stale_pool_scale", "_after_member_left", "_open_rescue_seat", "_rescue_deadline")
@@ -55,6 +57,9 @@ class Server:
             "FL_CONFIG": {"IP_TIMEOUT_S": 900}, "STALE_DAMP_HALF_STEPS": 32.0,
             "_spawn_pool_completion": self.completed.append,
         }
+        ns = self.ns
+        ns["_tasks"] = TaskState(ns["db"], ns["round_state"], ns["task_tickets"])
+        ns["_pool_state"] = PoolState(ns["pools"], ns["client_pool_map"], ns["ready_pools"])
         found = {n.name for n in TREE.body if isinstance(n, ast.FunctionDef)}
         assert not set(FUNCS) - found, f"server.py does not define {set(FUNCS) - found}"
         body = [n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name in FUNCS]
@@ -243,3 +248,31 @@ def test_database_written_by_the_previous_version_is_still_restored(tmp_path):
     assert new.restored is True
     assert new.pools["p1"].get("weight_step") is None
     assert new._stale_pool_scale(None, 103) == 1.0
+
+
+def test_restart_only_recovers_tickets_for_outstanding_members(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    pool = old.train("p1", A, B)
+    for key in (A, B, C):
+        old.orch.admission.issue(key, "task_p1", 7, pool_id="p1")
+    old.deliver(pool, B)
+
+    new = restart(old, step=100)
+    assert new.client_pool_map == {A: "p1"}
+    assert set(new.task_tickets) == {A}
+    ticket = new.orch.admission.get(A)
+    assert new.task_tickets[A]["expiresAt"] == ticket.expires_at
+    assert new._ticket_for_task(A, "task_p1") == ticket
+
+
+def test_restart_skips_consumed_and_mismatched_tickets(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    old.train("p1", A, B)
+    old.orch.admission.issue(A, "task_p1", 7, pool_id="p1")
+    old.orch.admission.consume(A, "task_p1")
+    old.orch.admission.issue(B, "task_p1", 7, pool_id="other")
+    new = restart(old, step=100)
+    assert new.restored
+    assert new.task_tickets == {}
