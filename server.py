@@ -6034,8 +6034,8 @@ def round_watchdog():
                     success = False; loss_rejected = False
                     if ready:
                         step_before = global_step
-                        if HARDEN["LOSS_CHECK_MODE"] == "enforce": _ensure_rollback_point()
                         try:
+                            if HARDEN["LOSS_CHECK_MODE"] == "enforce": _ensure_rollback_point()
                             with _apply_lock:
                                 apply_round_aggregation(ready)
                         finally:

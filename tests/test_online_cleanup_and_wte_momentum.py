@@ -129,6 +129,79 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             ns,
         )
 
+    def test_second_holder_keeps_old_file_until_last_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_cleanup_ns(Path(tmp))
+            path = ns["DELTA_TEMP_DIR"] / "delta_shared.bin"
+            path.write_bytes(b"shared")
+            old = time.time() - 6 * 3600
+            os.utime(path, (old, old))
+            batch = [{"deltas": [(path, 1.0)]}]
+            pinned, finish = threading.Event(), threading.Event()
+
+            def second_holder():
+                with ns["pool_lock"]:
+                    ns["_protect_agg_deltas"](batch)
+                pinned.set()
+                finish.wait(10)
+                with ns["pool_lock"]:
+                    ns["_release_agg_deltas"](batch)
+
+            with ns["pool_lock"]:
+                ns["_protect_agg_deltas"](batch)
+            worker = threading.Thread(target=second_holder)
+            worker.start()
+            try:
+                self.assertTrue(pinned.wait(5))
+                with ns["pool_lock"]:
+                    ns["_release_agg_deltas"](batch)
+                ns["_cleanup_tick"]()
+                self.assertEqual(path.read_bytes(), b"shared")
+            finally:
+                finish.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            ns["_cleanup_tick"]()
+            self.assertFalse(path.exists())
+
+    def test_watchdog_releases_on_aggregation_error(self):
+        self._check_watchdog_failure("off")
+
+    def test_watchdog_releases_on_rollback_setup_error(self):
+        self._check_watchdog_failure("enforce")
+
+    def _check_watchdog_failure(self, mode):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_cleanup_ns(Path(tmp))
+            path = ns["DELTA_TEMP_DIR"] / "delta_round.bin"
+            path.touch()
+            ns["ready_pools"].append({"deltas": [(path, 1.0)]})
+            ns["round_state"].update(current_round=1, round_start_time=0,
+                                     round_duration_hours=1, participating_clients={})
+            observed = []
+
+            def fail(batch):
+                observed.append((str(path) in ns["_inflight_agg_deltas"],
+                                 ns["_apply_lock"].locked(), ns["pool_lock"].locked()))
+                raise RuntimeError("round apply failed")
+
+            ns.update(time=SimpleNamespace(time=time.time, sleep=mock.Mock(side_effect=[None, SystemExit])),
+                      ROUND_CONFIG={"ULTIMATUM_THRESHOLD": 0.9}, global_step=1,
+                      _apply_lock=threading.Lock(), apply_round_aggregation=fail,
+                      _persist_round_state=lambda: None)
+            ns["HARDEN"]["LOSS_CHECK_MODE"] = mode
+            ns["_ensure_rollback_point"] = mock.Mock(side_effect=RuntimeError("rollback setup failed"))
+            _load_server_funcs(("round_watchdog",), ns)
+            with self.assertLogs(ns["log"], level="ERROR") as logs, self.assertRaises(SystemExit):
+                ns["round_watchdog"]()
+            if mode == "off":
+                self.assertIn("Aggregation Failed: round apply failed", logs.output[0])
+                self.assertEqual(observed, [(True, True, False)])
+            else:
+                self.assertIn("Aggregation Failed: rollback setup failed", logs.output[0])
+                self.assertEqual(observed, [])
+            self.assertFalse(ns["_inflight_agg_deltas"])
+
     def test_cleanup_tick_preserves_old_inflight_delta_and_deletes_orphan(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_cleanup_ns(Path(tmp))
@@ -242,7 +315,9 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             ns.update(List=List, ORCH=None, _online_agg_queue=[], ONLINE_AGG_MAX_BATCH=8)
             _load_server_funcs(("_persist_agg_queued", "_persist_agg_started", "_persist_agg_finished",
                                 "_drain_online_agg_queue", "_complete_pool_sync"), ns)
-            ns["_complete_pool_sync"](pool)
+            with self.assertLogs(ns["log"], level="ERROR") as logs:
+                ns["_complete_pool_sync"](pool)
+            self.assertIn("simulated agg failure", logs.output[0])
 
             self.assertEqual(seen_p1_alive, [True], "Peer 1 >30m delta must not be deleted while queued")
             self.assertEqual(ns["_inflight_agg_deltas"], {}, "in-flight pin must release even on exception")
