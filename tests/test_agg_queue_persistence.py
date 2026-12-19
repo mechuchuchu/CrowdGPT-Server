@@ -19,7 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from coordinator.state.aggregation import DeltaPins
+from coordinator.state.aggregation import DeltaPins, OnlineAggregationQueue
 from orchestrator import Orchestrator  # noqa: E402
 
 TREE = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
@@ -46,7 +46,7 @@ class Server:
             "ORCH": self.orch, "DELTA_TEMP_DIR": self.deltas, "global_step": step,
             "pool_lock": threading.Lock(), "_apply_lock": threading.Lock(),
             "pools": {}, "ready_pools": [], "client_pool_map": {},
-            "_delta_pins": DeltaPins(), "_online_agg_queue": [],
+            "_delta_pins": DeltaPins(), "_online_agg_queue": OnlineAggregationQueue(),
             "ONLINE_AGG_MAX_BATCH": max_batch, "CROWDGPT_AGG_MODE": "online",
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2}, "POWER": {"SOLO_WEIGHT": 0.5},
             "POWER_POOL_ID": "power_solo", "MODEL_SIZE": 16,
@@ -74,7 +74,8 @@ class Server:
 
     @property
     def queue(self):
-        return self.ns["_online_agg_queue"]
+        with self.ns["pool_lock"]:
+            return self.ns["_online_agg_queue"].snapshot()
 
     def pool(self, pid: str, *, weight_step: int = 95, power: bool = False) -> dict:
         paths = {}
@@ -260,3 +261,37 @@ def test_boot_that_cannot_restore_the_round_still_applies_the_waiting_pools(boot
     while not after.applied and time.time() < deadline:
         time.sleep(0.01)
     assert after.applied == [["p1", "p2"]]
+
+
+@pytest.mark.parametrize("size", [0, 1, 2, 5])
+def test_restored_fifo_batches_keep_pins_through_persistence(boot, size):
+    server = boot(max_batch=2)
+    ns = server.ns
+    ids = ["z", "a", "d", "b", "c"][:size]
+    paths = {}
+    for pid in ids:
+        path = server.deltas / f"delta_{pid}.bin"
+        path.write_bytes(b"delta")
+        paths[pid] = str(path)
+        ns["_persist_agg_queued"]({"pool_id": pid, "deltas": [(str(path), 1.0)]})
+    assert ns["_restore_agg_queue"]() == size
+    assert len(server.queue) == size
+    pending = ids.copy()
+    finish = ns["_persist_agg_finished"]
+
+    def check_finish(batch):
+        current = pending[:2]
+        assert [entry["pool_id"] for entry in batch] == current
+        assert server.stored("applying") == current
+        assert server.stored("queued") == pending[2:]
+        assert len(server.queue) == len(pending[2:])
+        finish(batch)
+        assert server.stored("applying") == []
+        assert ns["_delta_pins"].snapshot() == {paths[pid] for pid in pending}
+        del pending[:2]
+
+    ns["_persist_agg_finished"] = check_finish
+    ns["_drain_online_agg_queue"]()
+    assert server.applied == [ids[i:i + 2] for i in range(0, size, 2)]
+    assert not pending and not server.queue
+    assert not ns["_delta_pins"].snapshot()

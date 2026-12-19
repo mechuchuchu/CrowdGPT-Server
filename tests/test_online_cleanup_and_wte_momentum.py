@@ -31,7 +31,7 @@ TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from coordinator.state.aggregation import DeltaPins
+from coordinator.state.aggregation import DeltaPins, OnlineAggregationQueue
 import outer_step  # noqa: E402
 
 try:
@@ -313,7 +313,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
                 raise RuntimeError("simulated agg failure")
 
             ns["apply_round_aggregation"] = _fake_apply
-            ns.update(List=List, ORCH=None, _online_agg_queue=[], ONLINE_AGG_MAX_BATCH=8)
+            ns.update(List=List, ORCH=None, _online_agg_queue=OnlineAggregationQueue(), ONLINE_AGG_MAX_BATCH=8)
             _load_server_funcs(("_persist_agg_queued", "_persist_agg_started", "_persist_agg_finished",
                                 "_drain_online_agg_queue", "_complete_pool_sync"), ns)
             with self.assertLogs(ns["log"], level="ERROR") as logs:
@@ -746,7 +746,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         applied_batches = []
         pool_lock = threading.Lock()
         inflight = DeltaPins()
-        queue = []
+        queue = OnlineAggregationQueue()
 
         def _fake_apply(batch):
             applied_batches.append([e["pool_id"] for e in batch])
@@ -804,7 +804,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         # ONLINE_AGG_MAX_BATCH=2 -> drained as [2 pools] + [1 pool] instead of 3 serial calls!
         self.assertEqual(sorted(len(b) for b in applied_batches), [1, 2])
         self.assertEqual(sorted(pid for b in applied_batches for pid in b), ["p_0", "p_1", "p_2"])
-        self.assertEqual(queue, [])
+        self.assertFalse(queue)
         self.assertFalse(inflight.snapshot())
 
     def test_load_ema_meta_and_stream_promote_f32_into_tensor(self):

@@ -13,6 +13,8 @@ import time
 import unittest
 from pathlib import Path
 
+from coordinator.state.aggregation import OnlineAggregationQueue
+
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 HELPERS = ("_record_update_dt", "_pool_lag", "_note_pool_lags", "_pool_lag_summary")
@@ -138,7 +140,7 @@ class CompletePoolPassesBaseStep(unittest.TestCase):
             "_protect_agg_deltas": lambda entries: None, "_release_agg_deltas": lambda entries: None,
             "_persist_agg_queued": lambda entry: None, "_persist_agg_started": lambda batch: None,
             "_persist_agg_finished": lambda batch: None,
-            "_online_agg_queue": [] if queue is None else queue, "ONLINE_AGG_MAX_BATCH": 8,
+            "_online_agg_queue": OnlineAggregationQueue() if queue is None else queue, "ONLINE_AGG_MAX_BATCH": 8,
         }
         exec(compile(_extract(("_complete_pool_sync", "_drain_online_agg_queue")), str(SERVER), "exec"), ns)
         pool = {"pool_id": "p1", "chunk_idx": 7, "clients": ["x", "y"], "hardware_sig": ("sig", 2),
@@ -153,7 +155,7 @@ class CompletePoolPassesBaseStep(unittest.TestCase):
 
     def test_online_queue_gets_a_complete_entry(self):
         # Another pool's thread can take the entry as soon as it is queued.
-        class Queue(list):
+        class Queue(OnlineAggregationQueue):
             seen = []
             def append(self, entry):
                 self.seen.append(dict(entry)); super().append(entry)

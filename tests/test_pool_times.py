@@ -12,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+from coordinator.state.aggregation import OnlineAggregationQueue
+
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 HELPERS = ("_times_append", "_note_task_ask", "_note_task_issued", "_note_pool_end", "_pool_times_summary")
@@ -176,7 +178,7 @@ class CompletePoolOutcome(unittest.TestCase):
             "_protect_agg_deltas": lambda entries: None, "_release_agg_deltas": lambda entries: None,
             "_persist_agg_queued": lambda entry: None, "_persist_agg_started": lambda batch: None,
             "_persist_agg_finished": lambda batch: None,
-            "_online_agg_queue": [], "ONLINE_AGG_MAX_BATCH": 8,
+            "_online_agg_queue": OnlineAggregationQueue(), "ONLINE_AGG_MAX_BATCH": 8,
         })
         exec(compile(_extract(("_complete_pool_sync", "_complete_pool_async", "_drain_online_agg_queue")),
                      str(SERVER), "exec"), ns)

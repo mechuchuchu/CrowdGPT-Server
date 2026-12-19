@@ -67,7 +67,11 @@ the round watchdog. The caller holds the lock when protecting or releasing
 a batch. Cleanup snapshots protected paths under that lock and scans files
 afterwards. Releasing the last reference restores the normal age rules.
 
-The application still owns the queues, files and locks.
+`OnlineAggregationQueue` in the same module holds waiting entries in a
+deque. Pool completion appends one entry after recording it. Recovery
+extends the queue in persisted order. The drainer takes at most
+`ONLINE_AGG_MAX_BATCH` entries as a list. `onlineQueueDepth` counts only
+waiting entries. The server still owns persistence, draining, files and locks.
 
 - Acquire nested locks in the order `pool_lock`, `shard_lock`, `weights_lock`.
 - Keep the before and after norm checks inside the same `_apply_lock` scope.

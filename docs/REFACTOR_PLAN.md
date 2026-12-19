@@ -2,10 +2,10 @@
 
 ## Resume here
 
-**Checkpoint after Phase 3A, 2026-12-19.** Next is **Phase 3B in
-CrowdGPT-Server**. Test bounded FIFO batches before moving the online
-queue into `coordinator/state/aggregation.py`. Keep the client unchanged
-as the compatibility reference during server state extraction.
+**Checkpoint after Phase 3B, 2026-12-19.** Next is **Phase 3C in
+CrowdGPT-Server**. Trace task, pool and round membership before moving
+state. Keep the client unchanged as the compatibility reference during
+server state extraction.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -67,7 +67,7 @@ Git objects or a source backup as well.
 | 0 | Establish baseline tests and wire comparisons | Initial checks done. Expand fixtures with each extraction. |
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
-| 3 | Give server state explicit owners and preserve synchronization | 3A complete, 3B next |
+| 3 | Give server state explicit owners and preserve synchronization | 3B complete, 3C next |
 | 4 | Separate task downloads, uploads, validation and commit | Planned |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
@@ -171,21 +171,39 @@ tests with one skip. Live training and production recovery were not run.
 python -m pytest -q tests/test_delta_pins.py tests/test_agg_queue_persistence.py tests/test_online_cleanup_and_wte_momentum.py tests/test_restart_drill.py tests/test_state_safety.py
 ```
 
-## Phase 3B–3E — remaining state ownership
+## Phase 3B — online aggregation queue
+
+The server baseline was `8dd9d45`. The persistence suite passed all 15
+cases before extraction, including the new FIFO and file protection checks.
+`OnlineAggregationQueue` now owns waiting entries and returns bounded lists
+in arrival order. The drainer still holds `_apply_lock` and takes a batch
+under `pool_lock`. Round status reads the waiting count alongside pool
+statistics. Restoring and appending entries use the same queue. No schema,
+wire format, lock order or weight arithmetic changed.
+The isolated Python 3.12 CPU run passed 617 tests with one skip. The
+focused run passed 80 tests. Three additional standalone queue tests
+added after full-suite collection passed separately. No live training or
+production recovery was performed.
+
+```bash
+python -m pytest -q tests/test_online_aggregation_queue.py tests/test_agg_queue_persistence.py tests/test_delta_pins.py tests/test_online_cleanup_and_wte_momentum.py tests/test_pool_lag.py tests/test_pool_times.py tests/test_event_loop_blocking.py tests/test_restart_drill.py
+```
+
+## Phase 3C–3E — remaining state ownership
 
 | Slice | Proposed owner | Dependencies and acceptance checks |
 | --- | --- | --- |
-| 3B | `state/aggregation.py` | Add queue operations, queue depth and bounded FIFO batches. Keep persistence calls in their current order. Test empty, partial, full and multiple batches. |
 | 3C | `state/tasks.py`, `state/pools.py` | Trace `db`, `round_state`, `pools`, `ready_pools`, `client_pool_map` and waiters. Test membership, expiry, rescue, round reset and restored tickets. |
 | 3D | `state/weights.py` | Track global weights, Engram weights, step and snapshot references. A held snapshot must remain readable across publication and eviction. Avoid tensor copies. |
 | 3E | `state/uploads.py`, `runtime.py` | Group session state with its existing synchronization and assemble the owners once. Verify concurrent finalize, cancellation, cleanup and restart. |
 
-### Start Phase 3B
+### Start Phase 3C
 
-Trace `_online_agg_queue` in restore, pool completion, draining and stats.
-Test empty, partial, exact-limit and multi-batch drains with distinct pool
-IDs. Verify that popping a batch leaves its files protected until persistence
-finishes. Keep the drainer and its lock boundaries in `server.py`.
+Trace writers and resets of `db["tasks"]`, `round_state`, `pools`,
+`ready_pools`, `client_pool_map` and `_WAITERS`. Check which tests replace
+these mappings. Start with a membership invariant across task expiry and
+ticket restoration, then cover rescue and round reset before moving state.
+Keep queue persistence and the round watchdog separate.
 
 ### Ordering that must survive every slice
 

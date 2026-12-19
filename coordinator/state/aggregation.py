@@ -1,4 +1,35 @@
-"""File references held by queued and running aggregations."""
+"""Online aggregation queue and file references shared with round aggregation."""
+
+from collections import deque
+
+
+class OnlineAggregationQueue:
+    """FIFO of waiting pools. Callers hold pool_lock for each operation.
+
+    Taking a batch transfers the entries to the drainer. Their delta pins
+    remain in effect until the drainer finishes persistence.
+    """
+
+    def __init__(self):
+        self._waiting: deque[dict] = deque()
+
+    def __len__(self) -> int:
+        return len(self._waiting)
+
+    def append(self, entry: dict) -> None:
+        self._waiting.append(entry)
+
+    def extend(self, entries) -> None:
+        self._waiting.extend(entries)
+
+    def take_batch(self, limit: int) -> list[dict]:
+        if limit < 1:
+            raise ValueError("batch limit must be positive")
+        return [self._waiting.popleft() for _ in range(min(limit, len(self)))]
+
+    def snapshot(self) -> list[dict]:
+        """Return waiting entries in order without removing them."""
+        return list(self._waiting)
 
 
 def _paths(entries):

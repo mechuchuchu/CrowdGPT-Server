@@ -162,7 +162,7 @@ from coordinator.config import (
     _env_float, _env_int, _parse_cidrs, load_cross_check, load_hardening,
     load_matchmaking, load_pool_bf16,
 )
-from coordinator.state.aggregation import DeltaPins
+from coordinator.state.aggregation import DeltaPins, OnlineAggregationQueue
 from coordinator.hardware import (
     _force_fp32_arch, _gpu_arch_class, _gpu_card_class, _infer_compute_cap,
     _infer_xpu_family, _pool_hardware_breakdown,
@@ -2179,9 +2179,7 @@ weights_lock = threading.RLock()
 # norm are taken in separate locked blocks, so two interleaved aggregations would compare the
 # norm across each other's writes and trip the sanity gate at random.  One serialisation point.
 _apply_lock = threading.Lock()
-# Coalescing queue for online pools waiting behind `_apply_lock` (protected by `pool_lock`).
-# Drained in bounded batches of ONLINE_AGG_MAX_BATCH so bursts never build multi-hour backlogs.
-_online_agg_queue: List[dict] = []
+
 
 
 def _protect_agg_deltas(entries) -> None:
@@ -2218,6 +2216,7 @@ pools: Dict[str, dict] = {}
 client_pool_map: Dict[str, str] = {}
 ready_pools: List[dict] = []
 pool_lock = threading.RLock()
+_online_agg_queue = OnlineAggregationQueue()
 _delta_pins = DeltaPins()  # Shared by online and round aggregation under pool_lock.
 
 # ============ AUTH ============
@@ -4682,10 +4681,9 @@ def _drain_online_agg_queue() -> None:
     with _apply_lock:
         while True:
             with pool_lock:
-                if not _online_agg_queue:
+                batch = _online_agg_queue.take_batch(ONLINE_AGG_MAX_BATCH)
+                if not batch:
                     break
-                batch = _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
-                del _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
             _persist_agg_started(batch)
             try:
                 _wait_no_serving()
@@ -8473,6 +8471,7 @@ def get_round_status(request: Request):
     time_left = round_state["round_duration_hours"] - round_elapsed_hours
     client_max_round = round_state["round_duration_hours"] if time_left < 0.25 else round_elapsed_hours + ROUND_CONFIG["TARGET_SUBMISSION_HOURS"]
     with pool_lock:
+        queue_depth = len(_online_agg_queue)
         mm = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
             "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
             "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
@@ -8502,7 +8501,7 @@ def get_round_status(request: Request):
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
         "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(_HF_REVISIONS),
         "hfUploadSteps": HF_UPLOAD_MAX_STEPS, "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
-        "onlineQueueDepth": len(_online_agg_queue),
+        "onlineQueueDepth": queue_depth,
         "taskFlow": {"streams": _TASK_FLOW["streams"], "metadataOnly": _TASK_FLOW["metadata_only"],
                      "bytesPerStream": (MODEL_SIZE + ENG_PARAMS) * 2,
                      "taskGB": round(_TASK_FLOW["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
