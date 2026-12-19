@@ -27,7 +27,7 @@ def _parse_cidrs(raw):
     return nets
 
 
-def load_hardening(tokens_per_sample):
+def load_hardening(tokens_per_sample, *, public_url=None):
     config = {
         "MIN_TRAIN_TIME_S": _env_int("CROWDGPT_MIN_TRAIN_TIME_S", 900),
         "MIN_SUBMIT_INTERVAL_S": _env_int("CROWDGPT_MIN_SUBMIT_INTERVAL_S", 0),
@@ -65,7 +65,7 @@ def load_hardening(tokens_per_sample):
         "LOSS_TOLERANCE": _env_float("CROWDGPT_LOSS_TOLERANCE", 0.0),
         "LOSS_FAIL_OPEN": os.getenv("CROWDGPT_LOSS_FAIL_OPEN", "1") == "1",
         "LOSS_TIMEOUT_S": _env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
-        "PUBLIC_URL": os.getenv("CROWDGPT_PUBLIC_URL", "https://server.crowdgpt.net").rstrip("/"),
+        "PUBLIC_URL": (public_url or os.getenv("CROWDGPT_PUBLIC_URL") or "https://server.crowdgpt.net").rstrip("/"),
     }
     if config["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): config["LOSS_CHECK_MODE"] = "off"
     return config

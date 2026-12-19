@@ -8,8 +8,7 @@ before moving any locks or changing who owns the queue. No Phase 3 production
 code has been written at this checkpoint.
 
 The two Git repositories are independent. Both use the branch
-`code_seperate` (spelling intentional). These are local commit IDs recorded
-at handoff. A remote copy of the branch has not been verified.
+`code_seperate` (spelling intentional). The table records the original phase checkpoints.
 
 | Milestone | CrowdGPT | CrowdGPT-Server |
 | --- | --- | --- |
@@ -22,6 +21,22 @@ Use [Code structure](CODE_STRUCTURE.md) for current ownership. The companion
 repository has its own `docs/REFACTOR_PLAN.md` with the other half of this
 plan. Future module paths below are proposals. Locate functions by symbol
 because the line numbers will change.
+
+### Main sync after Phase 2 (2026-12-19)
+
+Merged client `dfea3e2` and server `987f508` into the respective
+`code_seperate` branches. The pre-merge checkpoints are `b65d209` and
+`d5be5f6`. Phase 3A is still next. No queue or lock ownership changed.
+
+The AMD display labels use the hardware registry passed by the server.
+DirectML names stay out of matchmaking. The server supplies its configured
+public URL to the hardening loader and password recovery. Live SMTP and
+production recovery were not exercised.
+
+The clean Python 3.12 CPU snapshot passed the full suite below with
+607 passes and one skip. A separate run of the configuration, pool
+breakdown and XPU suites passed all 13 tests, including the URL
+precedence test added after full-suite collection.
 
 ### Recover the working context
 
@@ -131,8 +146,8 @@ dictionaries and locks still belong to `server.py`.
 The Phase 2 full CPU run recorded 601 passes, one skip and one failure.
 The failed test searched the old file for a literal RAM limit. It now checks
 `load_hardening(512)["KRUM_RAM_BYTES"]`. The focused rerun passed all 24
-tests across the affected file and configuration suite. **Rerun the full
-server suite before Phase 3** to establish a clean baseline. The optional
+tests across the affected file and configuration suite. The main sync above established a clean
+full-suite baseline for Phase 3. The optional
 `sidecar/Crowd-v1/packing/pack_flat.py` helper was absent. Ten environment
 configurations covering 62 keys matched the old settings in a one-off
 comparison. The temporary comparison script is outside Git.

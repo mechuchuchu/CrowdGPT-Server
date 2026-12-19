@@ -28,7 +28,7 @@ the HTTP app or initialize persistent storage.
 
 | Loader | Owner in `server.py` | Input or constraint |
 | --- | --- | --- |
-| `load_hardening(tokens_per_sample)` | `HARDEN` | The dataset token count determines the default step limit. |
+| `load_hardening(tokens_per_sample, *, public_url=None)` | `HARDEN` | The dataset token count determines the default step limit. The configured public URL takes precedence over the environment. |
 | `load_cross_check()` | `CROSS_CHECK` | Invalid learning rate and warmup fall back to 0.0001 and 10 steps. |
 | `load_pool_bf16()` | `POOL_BF16` | The default `arch` mode groups clients by architecture and compute capability. |
 | `load_matchmaking()` | `MATCHMAKING` | Pool size, deadlines, throughput estimates and overflow settings use the existing pool policy. |
@@ -37,6 +37,9 @@ The server still owns the mutable dictionaries, hardware registry, waiting
 clients and pool locks. Calling a loader again does not update a running
 server. Hardware helpers only inspect the arguments they receive. The
 reported compute capability takes precedence over a name-based fallback.
+Both status endpoints pass the hardware registry to the pool breakdown
+helper for per-client AMD family labels. DirectML device names are used
+only for display and do not affect matchmaking.
 
 ## Dependency rules
 

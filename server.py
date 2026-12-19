@@ -240,6 +240,21 @@ ROUND_BYTES_START = {"requests": 0, "bytesIn": 0, "bytesOut": 0}
 NODE_ID = None
 ORCH_DB_PATH = Path(os.getenv("CROWDGPT_ORCHESTRATOR_DB", str(BASE_DIR / "orchestrator_state.sqlite3")))
 
+# Password recovery mail. Fill these in on the deployed copy; leave them empty in git.
+# A value written above wins; an empty value falls back to the environment (Docker/.env).
+CROWDGPT_PUBLIC_URL = ""
+CROWDGPT_SMTP_HOST = ""
+CROWDGPT_SMTP_PORT = ""
+CROWDGPT_SMTP_FROM = ""
+CROWDGPT_SMTP_USERNAME = ""
+CROWDGPT_SMTP_PASSWORD = ""
+CROWDGPT_PUBLIC_URL = CROWDGPT_PUBLIC_URL or os.getenv("CROWDGPT_PUBLIC_URL", "")
+CROWDGPT_SMTP_HOST = CROWDGPT_SMTP_HOST or os.getenv("CROWDGPT_SMTP_HOST", "")
+CROWDGPT_SMTP_PORT = CROWDGPT_SMTP_PORT or os.getenv("CROWDGPT_SMTP_PORT", "587")
+CROWDGPT_SMTP_FROM = CROWDGPT_SMTP_FROM or os.getenv("CROWDGPT_SMTP_FROM", "")
+CROWDGPT_SMTP_USERNAME = CROWDGPT_SMTP_USERNAME or os.getenv("CROWDGPT_SMTP_USERNAME", "")
+CROWDGPT_SMTP_PASSWORD = CROWDGPT_SMTP_PASSWORD or os.getenv("CROWDGPT_SMTP_PASSWORD", "")
+
 def _open_orchestrator():
     global ORCH, OBJECT_STORE
     if Orchestrator is None:
@@ -268,7 +283,7 @@ def _open_orchestrator():
             global NODE_ID
             reg = NodeRegistry(ORCH.store)
             rec = local_node_record(ORCH.identity,
-                endpoints=[os.getenv("CROWDGPT_PUBLIC_URL", "http://localhost:5006")],
+                endpoints=[CROWDGPT_PUBLIC_URL or "http://localhost:5006"],
                 roles=["leader", "witness", "validator"],
                 software_version="3.2", started_at=datetime.now(timezone.utc).isoformat())
             reg.register(rec)
@@ -1870,7 +1885,7 @@ STALE_DAMP_HALF_STEPS = _env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
 FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
                                                FL_CONFIG["MAX_DELTA_APPLY_NORM"])
 FL_CONFIG["SERVER_LR"] = _env_float("CROWDGPT_SERVER_LR", FL_CONFIG["SERVER_LR"])
-HARDEN = load_hardening(DATASET_CONFIG["tokensPerSample"])
+HARDEN = load_hardening(DATASET_CONFIG["tokensPerSample"], public_url=CROWDGPT_PUBLIC_URL)
 # Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
 # next to its literal, and a literal that is filled in is never replaced by the environment.
 
@@ -2226,8 +2241,16 @@ _reset_requests: Dict[str, list] = {}
 _reset_attempts: Dict[str, list] = {}
 _auth_rate_lock = threading.Lock()
 
+_reset_env = {
+    "CROWDGPT_PUBLIC_URL": CROWDGPT_PUBLIC_URL,
+    "CROWDGPT_SMTP_HOST": CROWDGPT_SMTP_HOST,
+    "CROWDGPT_SMTP_PORT": CROWDGPT_SMTP_PORT,
+    "CROWDGPT_SMTP_FROM": CROWDGPT_SMTP_FROM,
+    "CROWDGPT_SMTP_USERNAME": CROWDGPT_SMTP_USERNAME,
+    "CROWDGPT_SMTP_PASSWORD": CROWDGPT_SMTP_PASSWORD,
+}
 try:
-    _reset_mailer = ResetMailer.from_env(os.environ)
+    _reset_mailer = ResetMailer.from_env(_reset_env)
 except ValueError:
     _reset_mailer = None
     log.warning("Password recovery disabled: check CROWDGPT_PUBLIC_URL and CROWDGPT_SMTP_* settings")
@@ -2386,8 +2409,9 @@ def _pool_archs(pool: dict) -> set:
     """Distinct GPU arch classes across the pool's clients."""
     out = set()
     for c in pool["clients"]:
-        gpu = (client_hardware.get(c) or {}).get("gpu") or ""
-        a = _gpu_arch_class(gpu)
+        hw = client_hardware.get(c) or {}
+        if (hw.get("backend") or "").upper() == "DIRECTML": continue   # display-only name; arch stays unknown (see _hw_signature)
+        a = _gpu_arch_class(hw.get("gpu") or "")
         if a and a != "unknown":
             out.add(a)
     return out
@@ -2396,8 +2420,9 @@ def _pool_cards(pool: dict) -> set:
     """Distinct GPU card classes across the pool's clients."""
     out = set()
     for c in pool["clients"]:
-        gpu = (client_hardware.get(c) or {}).get("gpu") or ""
-        card = _gpu_card_class(gpu)
+        hw = client_hardware.get(c) or {}
+        if (hw.get("backend") or "").upper() == "DIRECTML": continue
+        card = _gpu_card_class(hw.get("gpu") or "")
         if card and card != "unknown":
             out.add(card)
     return out
@@ -3193,7 +3218,16 @@ def _hw_signature(client_key: str) -> tuple:
     cc       = (hw.get("compute_cap") or "").lower()
     engram   = bool(hw.get("engram", True))
     compiled = hw.get("compiled")   # True / False from 4.23+ X-Client-Compiled, None for legacy
-    return (backend, bucket, autocast, optim, _gpu_arch_class(gpu), _gpu_card_class(gpu), cc, engram, compiled)
+    # DirectML clients now report their real card name for the public page's
+    # family labels, but that name must not enter matchmaking: a DirectML
+    # client used to arrive as arch/card "unknown" with no cc, and it must
+    # keep pooling exactly as before (see _gpu_display_class).
+    if backend == "DIRECTML":
+        arch = card = "unknown"
+        cc = ""
+    else:
+        arch, card = _gpu_arch_class(gpu), _gpu_card_class(gpu)
+    return (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
     """v2.3 ASYMMETRIC matching — backend exact, optimizer normalize+wildcard,
@@ -5432,7 +5466,7 @@ def update_and_save_status(push_hf: bool = True):
             "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
             "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
             "readyPools": len(ready_pools)}
-        mm_snapshot["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
+        mm_snapshot["poolBreakdown"] = _pool_hardware_breakdown(pools.values(), client_hardware)
     status_data = {"totalParticipants": total_participants,
         "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": total_tokens,
@@ -8537,7 +8571,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     }
     hw = client_hardware[client_key]
     # ── Force fp32 for legacy/divergent archs ──
-    if _force_fp32_arch(hw.get("gpu") or ""):
+    # DirectML always (its reported name is display-only and must not un-force fp32; see _hw_signature).
+    if (hw.get("backend") or "").upper() == "DIRECTML" or _force_fp32_arch(hw.get("gpu") or ""):
         native_ac = hw["autocast"]
         hw["autocast"] = "fp32"
         # Only when it actually changes something: a client that is already fp32 (MPS, CPU, a
@@ -9331,7 +9366,7 @@ async def _read_recovery_json(request: Request):
 
 @app.get(RESET_PATH, response_class=HTMLResponse)
 def auth_recovery_page():
-    return recovery_page(_reset_mailer is not None)
+    return recovery_page(True, mail_enabled=_reset_mailer is not None, min_length=PASSWORD_MIN_LEN)
 
 
 @app.post("/auth/forgot-password", status_code=202)
@@ -9388,8 +9423,6 @@ def _confirm_password_reset(token, password):
 
 @app.post(RESET_PATH)
 async def auth_reset_password(request: Request):
-    if _reset_mailer is None:
-        raise HTTPException(503, "Password recovery is unavailable")
     if not _rate_limit_auth(get_client_ip(request), _reset_attempts, 10, 900):
         raise HTTPException(429, "Too many recovery attempts; try again later")
     data = await _read_recovery_json(request)
@@ -9764,6 +9797,42 @@ def admin_set_user_stats(request: Request = None, secret: str = "", user_id: str
     return {"user_id": user_id, "username": u["username"],
         "stats": {k: s.get(k, 0) for k in ("contributions","byzantine_flags","totalTokens","totalSteps")},
         "trustScore": compute_trust_score(s)}
+
+@app.api_route("/api/admin/password_reset", methods=["GET", "POST"])
+def admin_password_reset(request: Request = None, secret: str = "", email: str = "", username: str = ""):
+    """Issue a password-reset link for manual delivery, without needing SMTP. Requires the admin
+    secret and a username or email. Replaces any previous reset link on the account."""
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    want_user = username.strip().lower()
+    want_email = email.strip().lower()
+    if not want_user and not want_email:
+        raise HTTPException(400, "username or email required")
+    with users_lock:
+        matches = [(uid, user) for uid, user in users_db["users"].items()
+                   if (want_user and str(user.get("username", "")).lower() == want_user)
+                   or (want_email and str(user.get("email", "")).lower() == want_email)]
+        if not matches: raise HTTPException(404, "Account not found")
+        if len(matches) > 1: raise HTTPException(409, "More than one account matches")
+        uid, user = matches[0]
+        if _is_user_banned(uid): raise HTTPException(403, "Account suspended")
+        token = generate_token()
+        reset = {"digest": hashlib.sha256(token.encode("ascii")).hexdigest(),
+                 "expires_at": time.time() + RESET_SECONDS}
+        try:
+            _save_recovery_change(uid, {**user, "password_reset": reset})
+        except OSError:
+            log.error("Could not save admin password reset link")
+            raise HTTPException(503, "Could not save the reset link; try again") from None
+    base = (CROWDGPT_PUBLIC_URL or HARDEN.get("PUBLIC_URL") or "https://server.crowdgpt.net").rstrip("/")
+    link = f"{base}{RESET_PATH}#token={token}"
+    log.info(f"🔑 Admin issued a password reset link for {user['username']}")
+    return JSONResponse({
+        "status": "ok",
+        "username": user["username"],
+        "email": user.get("email"),
+        "reset_url": link,
+        "expires_in_seconds": RESET_SECONDS,
+    }, headers={"Cache-Control": "no-store"})
 
 def _reset_weights_to_init():
     """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
@@ -10174,7 +10243,7 @@ def get_stats(request: Request):
             "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
             "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
             "readyPools": len(ready_pools)}
-        mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
+        mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values(), client_hardware)
         mm["poolTimes"] = _pool_times_summary()
     return {"totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],

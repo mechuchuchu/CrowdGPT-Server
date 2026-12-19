@@ -7,6 +7,14 @@ from coordinator import config
 
 
 class SettingsTests(unittest.TestCase):
+    @patch.dict("os.environ", {"CROWDGPT_PUBLIC_URL": "https://env.example/"})
+    def test_public_url_precedence(self):
+        self.assertEqual(config.load_hardening(512, public_url="https://local.example/")["PUBLIC_URL"],
+                         "https://local.example")
+        self.assertEqual(config.load_hardening(512)["PUBLIC_URL"], "https://env.example")
+        with patch.dict("os.environ", {"CROWDGPT_PUBLIC_URL": ""}):
+            self.assertEqual(config.load_hardening(512)["PUBLIC_URL"], "https://server.crowdgpt.net")
+
     @patch.dict("os.environ", {"CROWDGPT_TRUSTED_PROXIES": "192.0.2.4/24,bad,::1",
                                "CROWDGPT_LOSS_CHECK_MODE": "bad",
                                "CROWDGPT_MAX_CONCURRENT_UPLOADS": "bad"}, clear=True)
