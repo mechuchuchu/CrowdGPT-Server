@@ -6,11 +6,11 @@ Read the agent handoff in the sibling repository at
 `CrowdGPT/docs/HANDOFF.md` for the tested revisions, current
 verification results and first steps for the next change.
 
-**Checkpoint after Phase 4B step 3, 2026-12-19.** Blocking delta uploads
-and status polling live in `CrowdGPT/crowdgpt_client/transport/upload.py`.
-Next is **Phase 4B step 4 in CrowdGPT**. Move the background lifecycle while
-preserving the single upload slot, heartbeat progress, timing handoff,
-file cleanup and shutdown behavior. See `CrowdGPT/docs/TRANSPORT.md`.
+**Client Phase 4B complete, 2026-12-19.** Client commit `b67b42c` moved the
+background worker into `crowdgpt_client/transport/lifecycle.py`. See
+`CrowdGPT/docs/TRANSPORT.md` for handoff and shutdown behavior.
+Next is **Phase 4 in CrowdGPT-Server**. Characterize submission sessions
+and validation before separating payload parsing from durable commit.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -54,8 +54,8 @@ for repo in CrowdGPT CrowdGPT-Server; do
     git -C "$repo" diff --stat
     git -C "$repo" diff --cached --stat
 done
-git -C CrowdGPT merge-base --is-ancestor 9887156 HEAD
-git -C CrowdGPT-Server merge-base --is-ancestor 16a1791 HEAD
+git -C CrowdGPT merge-base --is-ancestor 7bdc3b3 HEAD
+git -C CrowdGPT-Server merge-base --is-ancestor cf4256e HEAD
 ```
 
 An ancestry check exits with zero on success. If a revision is absent or
@@ -73,7 +73,7 @@ Git objects or a source backup as well.
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
 | 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
-| 4 | Separate task downloads, uploads, validation and commit | Client 4B step 3 complete |
+| 4 | Separate task downloads, uploads, validation and commit | Client 4B complete, server validation open |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |
