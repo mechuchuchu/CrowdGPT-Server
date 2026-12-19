@@ -194,3 +194,27 @@ def test_ungranted_object_is_refused_before_storage_access(session, monkeypatch)
     assert exc.value.status_code == 400
     assert exc.value.detail == {"reason": "object_key_mismatch"}
     assert session["status"] == "open"
+
+
+def test_assembly_failure_keeps_parts_for_retry(session, tmp_path, monkeypatch):
+    import hashlib
+    part = session["dir"] / "part_000000.bin"
+    part.write_bytes(b"abc")
+    session.update(received={0}, total_bytes=3)
+    calls = []
+
+    def process(path, *args, **kwargs):
+        with open(path, "rb") as assembled:
+            calls.append(assembled.read())
+        return {"status": "success"}
+
+    monkeypatch.setattr(server, "_guarded_process", process)
+    with pytest.raises(server.HTTPException) as error:
+        server._finalize_upload(None, {}, UID)
+    assert error.value.detail == "Checksum mismatch"
+    assert not calls and session["status"] == "open"
+    assert part.exists() and not (tmp_path / f"{UID}_compressed.bin.gz").exists()
+    session["checksum"] = hashlib.sha256(b"abc").hexdigest()
+    assert server._finalize_upload(None, {}, UID) == {"status": "success"}
+    assert calls == [b"abc"]
+    assert not part.exists() and UID not in server._active_uploads

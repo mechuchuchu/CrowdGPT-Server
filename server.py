@@ -166,6 +166,7 @@ from coordinator.config import (
     _env_float, _env_int, _parse_cidrs, load_cross_check, load_hardening,
     load_matchmaking, load_pool_bf16,
 )
+from coordinator import upload_sessions
 from coordinator.runtime import CoordinatorRuntime
 from coordinator.state.weights import WeightState
 from coordinator.hardware import (
@@ -8651,15 +8652,10 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
     for k in required:
         if k not in data: raise HTTPException(status_code=400, detail=f"Missing field: {k}")
     task_id = str(data["taskId"])
-    if task_id not in db["tasks"]: raise HTTPException(status_code=404, detail="Task expired")
-
-    # NEW: fail fast if the submitter is not a member of the task's pool.
-    # Without this, an attacker holding one slot could use submit_init to
-    # start uploading deltas from other identities. Fail here (before any
-    # chunks are accepted) rather than at finalize time, so the attack
-    # never wastes server disk or bandwidth.
-    _task_meta = db["tasks"][task_id]
     with pool_lock:
+        _task_meta = db["tasks"].get(task_id)
+        if _task_meta is None:
+            raise HTTPException(404, "Task expired")
         _pool = pools.get(_task_meta.get("poolId"))
         if not _pool or _pool["status"] != "training" or client_key not in _pool["clients"]:
             log.warning(f"🚫 {client_key}: submit_init for {task_id} rejected — not a pool member")
@@ -8693,9 +8689,6 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
             "requires": {"engramCodec": "q4"}})
     _check_upload_admission(total_bytes)
     auth_user = get_current_user(request)
-    upload_id = uuid.uuid4().hex
-    up_dir = UPLOAD_DIR / upload_id
-    up_dir.mkdir(parents=True, exist_ok=True)
     meta = {"taskId": task_id, "totalBytes": total_bytes, "chunkSize": chunk_size, "chunks": chunks,
         "checksum": checksum, "weightFormat": fmt, "hasEngram": has_engram,
         "engramSparseCount": engram_sparse_count, "engramCodec": engram_codec, "loss": data.get("loss"),
@@ -8709,17 +8702,11 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
         "paradigm": data.get("paradigm") or "backprop",
         "dilocoInner": data.get("dilocoInner") or 0,
         "ticketId": data.get("ticketId"),
-        "checksum": checksum,
         "receipt": data.get("receipt"),
         "receiptSig": data.get("receiptSig"),
         "clientPubkey": data.get("clientPubkey") or request.headers.get("X-Client-Pubkey")}
-    with uploads_lock:
-        _active_uploads[upload_id] = {"dir": up_dir, "created": time.time(), "last_activity": time.time(),
-            "status": "open", "client_key": client_key, "client_ip": client_ip,
-            "user_uuid": auth_user["uuid"] if auth_user else None,
-            "chunks": chunks, "chunk_size": chunk_size, "total_bytes": total_bytes,
-            "checksum": checksum, "meta": meta, "received": set(),
-            "chunk_sizes": {}, "bytes_received": 0}
+    upload_id = upload_sessions.register(_uploads, UPLOAD_DIR, meta, client_key, client_ip,
+                                         auth_user["uuid"] if auth_user else None)
     if ORCH is not None:
         try:
             ORCH.submission.begin_upload(client_key, upload_id=upload_id,
@@ -8746,20 +8733,12 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
     _reason = _banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     if not _valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
-    with uploads_lock:
-        up = _active_uploads.get(uploadId)
-        if not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
-        _assert_upload_owner(up, request)
-        up_dir = up["dir"]; up["last_activity"] = time.time()
+    with upload_sessions.chunk_writer(_uploads, uploadId, index,
+                                      lambda up: _assert_upload_owner(up, request)) as writer:
+        up, part_tmp, was_received = writer
         chunk_limit = up["chunk_size"]
-        was_received = index in up["received"]
-        up["writers"] = up.get("writers", 0) + 1
-    part_tmp = up_dir / f"part_{index:06d}.{uuid.uuid4().hex}.tmp"
-    part_final = up_dir / f"part_{index:06d}.bin"
-    h = hashlib.sha256(); size = 0
-    try:
+        h = hashlib.sha256()
+        size = 0
         with open(part_tmp, 'wb') as f:
             try:
                 async for chunk in request.stream():
@@ -8772,30 +8751,11 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
         expected_sha = request.headers.get("X-Chunk-Sha256")
         if expected_sha and expected_sha.lower() != h.hexdigest():
             raise HTTPException(400, "Checksum mismatch")
-        with uploads_lock:
-            if _active_uploads.get(uploadId) is not up: raise HTTPException(404, "Unknown uploadId")
-            if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-            if not was_received and index in up["received"] and up["chunk_sizes"][index] == size:
-                # A concurrent request published this part while we were streaming.
-                return {"ok": True, "index": index, "size": size, "duplicate": True,
-                        "receivedChunks": len(up["received"]), "totalChunks": up["chunks"]}
-            old = up["chunk_sizes"].get(index, 0)
-            if up["bytes_received"] - old + size > up["total_bytes"]:
-                raise HTTPException(413, "Upload larger than declared totalBytes")
-            os.replace(part_tmp, part_final)
-            up["chunk_sizes"][index] = size
-            up["bytes_received"] = up["bytes_received"] - old + size
-            up["received"].add(index); up["last_activity"] = time.time()
-        if ORCH is not None:
+        result = upload_sessions.publish_chunk(_uploads, uploadId, up, index, part_tmp, size, was_received)
+        if ORCH is not None and not result.get("duplicate"):
             try: ORCH.submission.mark_chunk(uploadId, index, size=size)
             except Exception as e: log.warning(f"⚠️ chunk persist failed: {e}")
-        return {"ok": True, "index": index, "size": size,
-                "receivedChunks": len(up["received"]), "totalChunks": up["chunks"]}
-    finally:
-        with uploads_lock:
-            up["writers"] -= 1
-        try: part_tmp.unlink(missing_ok=True)
-        except OSError: pass
+        return result
 
 def _purge_finalize_results():
     _uploads.purge_results(time.time(), _FINALIZE_RESULT_TTL_S)
@@ -8889,16 +8849,8 @@ def _start_async_finalize(request: Request, data: dict, upload_id: str):
     # the uploadId must not be able to poison the victim's entry (the spawn thread
     # would store its own 403 as the upload's outcome).
     _assert_upload_owner(up, request)
-    with uploads_lock:
-        # A racing retry may already have replaced the error we observed.
-        if _FINALIZE_RESULTS.get(upload_id) is not entry:
-            return JSONResponse({"status": "finalizing"}, status_code=202)
-        if _active_uploads.get(upload_id) is not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") == "finalizing":
-            return JSONResponse({"status": "finalizing"}, status_code=202)
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        if not _uploads.claim(upload_id, up, background=True):
-            raise HTTPException(503, "Server busy", headers={"Retry-After": "30"})
+    if not upload_sessions.claim_finalize(_uploads, upload_id, up, background=True, observed=entry):
+        return JSONResponse({"status": "finalizing"}, status_code=202)
     try:
         threading.Thread(target=_run_async_finalize, args=(request, data, upload_id),
                          daemon=True, name=f"crowd-finalize-{upload_id[:8]}").start()
@@ -8979,10 +8931,7 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
     if claimed:
         # The async worker owns the claim through publication of the poll result.
         return _process_claimed_upload(request, data, upload_id, up, slot_wait_s)
-    with uploads_lock:
-        if _active_uploads.get(upload_id) is not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        _uploads.claim(upload_id, up)
+    upload_sessions.claim_finalize(_uploads, upload_id, up)
     completed = False
     try:
         result = _process_claimed_upload(request, data, upload_id, up, slot_wait_s)
@@ -9011,37 +8960,18 @@ def _process_claimed_upload(request, data, upload_id, up, slot_wait_s):
         try: OBJECT_STORE.delete(str(object_key))
         except Exception as e: log.warning(f"⚠️ finalized object cleanup failed: {e}")
         return result
-    if len(up["received"]) != up["chunks"]: raise HTTPException(400, "Missing chunks")
-    compressed_path = UPLOAD_DIR / f"{upload_id}_compressed.bin.gz"
     try:
-        h = hashlib.sha256(); total = 0
-        with open(compressed_path, 'wb') as out:
-            for i in range(up["chunks"]):
-                part = up["dir"] / f"part_{i:06d}.bin"
-                if not part.exists(): raise HTTPException(400, f"Missing chunk {i}")
-                with open(part, 'rb') as inp:
-                    while True:
-                        b = inp.read(4 * 1024 * 1024)
-                        if not b: break
-                        total += len(b)
-                        if total > up["total_bytes"]: raise HTTPException(400, "Too large")
-                        out.write(b); h.update(b)
-        if total != up["total_bytes"]: raise HTTPException(400, "Size mismatch")
-        if h.hexdigest() != up["checksum"]: raise HTTPException(400, "Checksum mismatch")
-        result = _guarded_process(str(compressed_path), client_ip, client_key, request, up["meta"], slot_wait_s=slot_wait_s)
-        if ORCH is not None:
-            try: ORCH.submission.complete_upload(upload_id, result)
-            except Exception as e: log.warning(f"⚠️ finalize result persist failed: {e}")
-        return result
+        with upload_sessions.assembled_upload(UPLOAD_DIR, upload_id, up) as path:
+            result = _guarded_process(path, client_ip, client_key, request, up["meta"], slot_wait_s=slot_wait_s)
+            if ORCH is not None:
+                try: ORCH.submission.complete_upload(upload_id, result)
+                except Exception as e: log.warning(f"⚠️ finalize result persist failed: {e}")
+            return result
     except HTTPException: raise
     except Exception as e:
         log.error(f"❌ Finalize failed: {e}")
         import traceback; traceback.print_exc()
         raise HTTPException(400, f"Finalize failed: {e}")
-    finally:
-        try:
-            if os.path.exists(compressed_path): os.unlink(compressed_path)
-        except Exception: pass
 
 # ============ AUTH ROUTES ============
 @app.post("/auth/register")
