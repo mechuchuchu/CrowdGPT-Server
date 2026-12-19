@@ -13,12 +13,40 @@ The codec package is required even when the optional orchestrator is disabled.
 | Startup settings | [config.py](../coordinator/config.py) | Read and validate submission limits, cohort targets, BF16 policy and matchmaking settings. |
 | Hardware classification | [hardware.py](../coordinator/hardware.py) | Infer missing compute capabilities, classify devices and count pool members by hardware. |
 | Task assignment | `server.py` | `get_task`, `_matchmake` and `_build_task_payload` assign clients to pools and advertise task parameters. |
-| Upload | `server.py` | Direct submissions and chunked uploads converge on `process_decompressed_payload`. |
+| Upload routes | `server.py` | Check ownership, admission, executor limits and replay. Both paths call `_guarded_process`. |
+| Chunk sessions | [upload_sessions.py](../coordinator/upload_sessions.py) | Register sessions, pin writers, publish verified parts, claim finalization and assemble the checked file. |
+| Payload framing | [submissions.py](../coordinator/submissions.py) | Bound JSON reads, match init fields and track ownership of a prepared file. |
 | Dense values | [weights.py](../coordinator/codecs/weights.py) | Convert weights into BF16, FP16 or FP8 bytes and decode dense chunks, including FP32. |
 | Engram Q4 | [engram.py](../coordinator/codecs/engram.py) | Compute row size and encode or decode a bounded set of rows. |
-| Validation and commit | `server.py` | Validate format, sizes, finite values and membership. Record accepted submissions and manage temporary files. |
+| Preparation | `server.py` | `_prepare_submission` validates and normalizes the delta, then returns a `PreparedDelta` or an early duplicate response. |
+| Commit | `server.py` | `_commit_submission` rechecks live state, transfers the file to the pool, records the submission and updates statistics. |
 | Aggregation | `server.py`, `krum_stream.py`, `outer_step.py` | Queue eligible updates, combine deltas and update global weights. |
 | Recovery | `server.py`, [orchestrator](ORCHESTRATOR_MODULES.md) | Persist records and restore coordinator state during startup. |
+
+### Ownership through submission
+
+1. The direct handler checks size and sender admission before reading the
+   body. Its temporary file lasts through processing. Chunk writers stream
+   to private files, then check the session again before atomic replacement.
+   A failed assembly removes its own output and leaves the parts for retry.
+   The object store path verifies the granted key and hash separately.
+2. `_guarded_process` bounds processing concurrency. The decompressor owns
+   its output until `process_decompressed_payload` returns. Ticket replay
+   and receipt checks precede preparation. Replay uses the same bounded
+   header reader as submission.
+3. Preparation closes the decoded file and removes scratch files before
+   commit. A unique suffix on each pending delta prevents two submissions
+   from sharing a path in the same millisecond. A refused commit removes
+   only its unpublished file.
+4. Commit acquires `pool_lock` then `shard_lock`. It rechecks the round,
+   quota, task identity, pool, membership, duplicates and ticket. Counting
+   and ticket consumption precede transfer to the pool. The shard lock
+   is released before recording the submission. Pool completion starts
+   outside the pool lock. Statistics, user credit and recovery state follow.
+   These writes retain the existing best-effort persistence behavior.
+5. A background finalizer publishes its result and releases its claim
+   together. Polling and replay stay in the routes. Processing and assembly
+   permits remain separate, including during retry.
 
 ## Configuration boundaries
 

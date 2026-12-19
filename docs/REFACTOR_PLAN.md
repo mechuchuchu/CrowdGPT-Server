@@ -6,11 +6,12 @@ Read the agent handoff in the sibling repository at
 `CrowdGPT/docs/HANDOFF.md` for the tested revisions, current
 verification results and first steps for the next change.
 
-**Client Phase 4B complete, 2026-12-19.** Client commit `b67b42c` moved the
-background worker into `crowdgpt_client/transport/lifecycle.py`. See
-`CrowdGPT/docs/TRANSPORT.md` for handoff and shutdown behavior.
-Next is **Phase 4 in CrowdGPT-Server**. Characterize submission sessions
-and validation before separating payload parsing from durable commit.
+**Phase 4 complete, 2026-12-19.** Client upload ownership is documented
+in `CrowdGPT/docs/TRANSPORT.md`. The server submission path and lock order
+are in `CrowdGPT-Server/docs/CODE_STRUCTURE.md`. The server checkpoints
+are `6aabe6c` (sessions), `bd53221` (validation and commit) and `290c826`
+(limit tests). Next is **Phase 5 in CrowdGPT**. Start with deterministic
+dataset fixtures before extracting `StreamingShardDataset`.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -54,8 +55,8 @@ for repo in CrowdGPT CrowdGPT-Server; do
     git -C "$repo" diff --stat
     git -C "$repo" diff --cached --stat
 done
-git -C CrowdGPT merge-base --is-ancestor 7bdc3b3 HEAD
-git -C CrowdGPT-Server merge-base --is-ancestor cf4256e HEAD
+git -C CrowdGPT merge-base --is-ancestor c587edc HEAD
+git -C CrowdGPT-Server merge-base --is-ancestor 290c826 HEAD
 ```
 
 An ancestry check exits with zero on success. If a revision is absent or
@@ -73,7 +74,7 @@ Git objects or a source backup as well.
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
 | 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
-| 4 | Separate task downloads, uploads, validation and commit | Client 4B complete, server validation open |
+| 4 | Separate task downloads, uploads, validation and commit | Complete through server submission validation |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |
@@ -300,18 +301,43 @@ python -m pytest -q tests/test_{upload_state,upload_to_aggregation,event_loop_bl
   missing files and future steps. Preserve the in-memory fallback when
   `ORCH` is unavailable.
 
+## Phase 4 — submission and validation
+
+The pre-change server revision was `d7b708f`. The two extractions can
+be reviewed independently. The [submission path](CODE_STRUCTURE.md#submission-path)
+describes the current owners. No generated client bundle, route, database
+schema or release artifact changed.
+
+- `6aabe6c` moved session operations into `coordinator/upload_sessions.py`.
+  The existing `UploadState` still owns the registry, locks and permits.
+  The focused suite passed 54 tests at this checkpoint.
+- `bd53221` separated preparation from commit and added the shared bounded
+  JSON reader in `coordinator/submissions.py`. Invalid JSON, non-object
+  headers and structured task IDs now return HTTP 400. On the old revision
+  a task removed mid-write, a changed round or an expired ticket could still
+  be counted. Commit now returns 404 for an expired or replaced task, the
+  existing duplicate response for a stale round and 403 for a rejected
+  ticket. The commit check uses the payload task and ticket IDs even on
+  direct requests. A failed ticket lookup also prevents publication.
+- A retry in the same millisecond could delete the accepted delta. Both
+  paths now use unique staging names. The test uploads two parts out of
+  order, retries directly with a fixed clock and checks the original bytes
+  and persistence count. All four regressions reproduced at `d7b708f`.
+- `290c826` replaced a source location assertion with handler tests that
+  check both HTTP 413 responses and preservation of the previous part.
+  The old assertion failed after moving total-byte accounting.
+
+At `290c826` the isolated CPU suite passed 686 tests and 17 subtests,
+with one skip and seven warnings. The 69 focused tests are included in
+that total. Live traffic, real object storage and GPU training remain
+untested. The commands below use the isolated snapshot described above.
+
+```bash
+python -m pytest -q tests/test_{direct_submit_admission,upload_state,upload_to_aggregation,engram_q4_and_guardrails,trust_limits}.py
+python -m pytest -q tests
+```
+
 ## Later server phases
-
-### Phase 4 — submission and validation
-
-Extract session management from `_init_upload`, `submit_chunk`,
-`_start_async_finalize` and `_finalize_upload`. Separate byte parsing and
-validation from the commit portion of `process_decompressed_payload`.
-Keep direct and chunked submissions on the same validation path. Check
-task expiry and pool membership again at commit. Preserve executor choice,
-slot deadlines, HTTP errors, status polling and the order of durable writes.
-Test repeated finalization, malformed payloads, missing chunks, stale tickets,
-disk failures and cleanup racing a finalizer.
 
 ### Phase 6 — matching and aggregation
 
