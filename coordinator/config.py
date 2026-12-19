@@ -41,14 +41,17 @@ def load_hardening(tokens_per_sample, *, public_url=None):
         "ENGRAM_ROW_NORM_MAX": _env_float("CROWDGPT_ENGRAM_ROW_NORM_MAX", 8.0),
         "ENGRAM_FULL_TRUST_WEIGHT": _env_float("CROWDGPT_ENGRAM_FULL_TRUST_WEIGHT", 0.2),
         "KRUM_F": _env_int("CROWDGPT_KRUM_F", 1),
-        # 1.5 GiB accommodates 2-3 sparse deltas at sparseFrac=0.0625 (~941 MB for a duo)
-        # without bypassing token-weight cross-checking while staying far under the 12-14 GiB cap.
+        # 1.5 GiB holds 2-3 sparse deltas at sparseFrac=0.0625 (~941 MB for a duo). A bigger cohort
+        # is compared band by band, which is slower and never skipped.
         "KRUM_RAM_BYTES": _env_int("CROWDGPT_KRUM_RAM_BYTES", 1536 * 1024 * 1024),
         "TOKEN_CAP_FACTOR": _env_float("CROWDGPT_TOKEN_CAP_FACTOR", 3.0),
         "DUP_REL_DIST": _env_float("CROWDGPT_DUP_REL_DIST", 0.02),
         "MIN_FREE_DISK_TASK_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_TASK_BYTES", 10 * 1024**3),
         "MIN_FREE_DISK_UPLOAD_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
         "MAX_OPEN_UPLOADS": _env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
+        # Direct (/fl/submit) uploads one sender may have in flight; its body is stored before the ticket
+        # can be read. The client answers 429 by switching to the chunked path. 0 = no cap.
+        "DIRECT_UPLOADS_PER_SENDER": _env_int("CROWDGPT_DIRECT_UPLOADS_PER_SENDER", 2),
         "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
         "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
         # The async finalize runs on a background thread with no proxy in front of it, so it

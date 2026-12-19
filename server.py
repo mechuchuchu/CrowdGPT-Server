@@ -118,6 +118,10 @@ import logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
 log = logging.getLogger(__name__)
 
+# Bumped on every merge into main, with its entry at the top of CHANGELOG.md
+# (tests/test_server_version.py checks that the two agree).
+SERVER_VERSION = "3.3"
+
 import numpy as np
 import torch
 try:
@@ -179,7 +183,7 @@ from coordinator.codecs.weights import (
 )
 from krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
-                          Unmeasurable, _parse_sparse as _parse_sparse_block)
+                          _parse_sparse as _parse_sparse_block)
 try:
     from krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
                              open_base_delta_band_reader as _open_base_delta_band_reader)
@@ -1929,7 +1933,7 @@ def _waited_s(client_key: str) -> float:
 # so its _WAITERS entry stays.
 POOL_TIMES_HOURS = 24
 POOL_TIMES_MAX = 5000
-_POOL_TIMES = {"waits": [], "members": [], "pools": []}
+_POOL_TIMES = {"waits": [], "members": [], "pools": [], "missing": []}
 _POOL_TIMES_LOCK = threading.Lock()
 _TASK_WAIT_SINCE: dict = {}     # client -> [first ask, last ask] while it has no task
 
@@ -1971,14 +1975,24 @@ def _note_task_issued(client_key: str, pool: dict, now: Optional[float] = None) 
         _times_append("waits", (now, max(0.0, now - float(st[0]))))
 
 
-def _note_pool_end(pool: dict, outcome: str, now: Optional[float] = None) -> None:
+def _note_pool_end(pool: dict, outcome: str, now: Optional[float] = None,
+                   missing: Optional[str] = None) -> None:
     """A pool is leaving the table. outcome: complete / partial / discarded / failed (after a
     completion), released (training timed out with no delta), dropped (round ended first),
-    dissolved (a solo forming pool that never found a partner)."""
+    dissolved (a solo forming pool that never found a partner), abandoned (every member left
+    before a delta came in).
+    Each member handed the task that never delivered is counted once with why: silent (stopped
+    polling) or released (gave the task back) when it left, else `missing` when given (round
+    ended), else deadline (still a member when the pool closed)."""
     now = time.time() if now is None else float(now)
     try:
         act = pool.get("activated_at")
-        subs = sorted(float(t) for t in (pool.get("submitted_at") or {}).values())
+        submitted = pool.get("submitted_at") or {}
+        left_why = pool.get("left_why") or {}
+        for c in pool.get("issued_to") or ():
+            if c not in submitted:
+                _times_append("missing", (now, left_why.get(c) or missing or "deadline"))
+        subs = sorted(float(t) for t in submitted.values())
         if act is not None:
             for t in subs:
                 _times_append("members", (now, max(0.0, t - float(act))))
@@ -1996,6 +2010,7 @@ def _pool_times_summary(now: Optional[float] = None) -> dict:
         waits = [sec for t, sec in _POOL_TIMES["waits"] if t >= cut]
         members = [sec for t, sec in _POOL_TIMES["members"] if t >= cut]
         recs = [r for r in _POOL_TIMES["pools"] if r[0] >= cut]
+        missing = [why for t, why in _POOL_TIMES["missing"] if t >= cut]
 
     def minutes(vals):
         vals = sorted(v / 60.0 for v in vals if v is not None)
@@ -2004,14 +2019,17 @@ def _pool_times_summary(now: Optional[float] = None) -> dict:
         def q(f): return round(vals[min(len(vals) - 1, int(f * len(vals)))], 1)
         return {"p50": q(0.5), "p90": q(0.9), "max": round(vals[-1], 1)}
 
-    outcomes = {}
+    outcomes, missed = {}, {}
     for r in recs:
         outcomes[r[1]] = outcomes.get(r[1], 0) + 1
+    for why in missing:
+        missed[why] = missed.get(why, 0) + 1
     tw, tm = sum(waits), sum(members)
     return {"hours": POOL_TIMES_HOURS, "tasks": len(waits), "deltas": len(members), "pools": len(recs),
             "waitForTaskMinutes": minutes(waits), "activationToDeltaMinutes": minutes(members),
             "deltaSpreadMinutes": minutes([r[2] for r in recs]),
             "completionMinutes": minutes([r[3] for r in recs]), "outcomes": outcomes,
+            "missingDeltas": missed,
             # share of member time spent asking for work rather than holding a task
             "waitShare": round(tw / (tw + tm), 3) if tw + tm > 0 else None}
 
@@ -3252,19 +3270,50 @@ def _pool_target_autocast(pool: dict) -> str:
     if pool_ac in ("fp32", "bf16"): return pool_ac
     return "bf16"   # unknown native → safe default for homogeneous pools
 
-def _effective_tok_s(hw) -> Tuple[Optional[float], bool]:
-    """(tok/s, assumed) for one pool member: its measured rate, or the assumed
-    UNMEASURED_* rate when it sent none.  An unmeasured member must still bind
-    the step caps at a conservative rate -- ignoring it sized the pool by its
-    fastest measured peer and discarded the unmeasured member's unfinished
-    work.  (None, False) only when no rate is measured and the assumed rate is
-    configured off (0)."""
+def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
+    """Measured training throughput for one member in `precision` ('bf16' or 'fp32'), or None.
+
+    Reads per-precision headers (X-Client-Tokens-Per-Sec-Bf16 / -Fp32) before falling
+    back to the legacy X-Client-Tokens-Per-Sec header:
+    - For 'bf16': prefer tok_s_bf16; if absent, fall back to legacy tok_s (or tok_s_fp32),
+      which is a conservative lower bound on bf16-native GPUs.
+    - For 'fp32': prefer tok_s_fp32; if absent and tok_s_bf16 is present, return None so
+      an unmeasured fp32 rate is not overestimated from a ~2x faster bf16 measurement;
+      otherwise (legacy client without per-precision headers) fall back to tok_s.
+    - For None / other: legacy tok_s, or min of any present per-precision rates.
+    """
     hw = hw or {}
-    rate = hw.get("tok_s")
-    if rate:
-        try: rate = float(rate)
-        except Exception: rate = None
-        if rate and math.isfinite(rate) and rate > 0: return rate, False
+    def _valid(v):
+        if v is None or isinstance(v, bool): return None
+        try: r = float(v)
+        except Exception: return None
+        return r if math.isfinite(r) and r > 0 else None
+    prec = str(precision or "").strip().lower()
+    r_bf16 = _valid(hw.get("tok_s_bf16"))
+    r_fp32 = _valid(hw.get("tok_s_fp32"))
+    r_legacy = _valid(hw.get("tok_s"))
+    if prec == "bf16":
+        if r_bf16 is not None: return r_bf16
+        return r_legacy if r_legacy is not None else r_fp32
+    if prec == "fp32":
+        if r_fp32 is not None: return r_fp32
+        if r_bf16 is not None: return None
+        return r_legacy
+    if r_legacy is not None: return r_legacy
+    rates = [r for r in (r_bf16, r_fp32) if r is not None]
+    return min(rates) if rates else None
+
+def _effective_tok_s(hw, precision: Optional[str] = None) -> Tuple[Optional[float], bool]:
+    """(tok/s, assumed) for one pool member: its measured rate for `precision` ('bf16'
+    or 'fp32', or legacy tok_s when None), or the assumed UNMEASURED_* rate when it sent
+    none.  An unmeasured member must still bind the step caps at a conservative rate --
+    ignoring it sized the pool by its fastest measured peer and discarded the unmeasured
+    member's unfinished work.  (None, False) only when no rate is measured and the
+    assumed rate is configured off (0)."""
+    hw = hw or {}
+    rate = _measured_tok_s(hw, precision)
+    if rate is not None:
+        return rate, False
     defaults = {"UNMEASURED_TOK_S": 450.0, "UNMEASURED_CPU_TOK_S": 150.0}
     key = "UNMEASURED_CPU_TOK_S" if str(hw.get("backend") or "").upper() == "CPU" else "UNMEASURED_TOK_S"
     try: assumed = float(MATCHMAKING.get(key, defaults[key]))
@@ -3272,16 +3321,17 @@ def _effective_tok_s(hw) -> Tuple[Optional[float], bool]:
     if not math.isfinite(assumed) or assumed <= 0: return None, False
     return assumed, True
 
-def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, Optional[float], bool, str]:
+def _throughput_step_cap(pool_id: str, clients: list, steps: int, precision: Optional[str] = None) -> Tuple[int, Optional[float], bool, str]:
     """Lower a pool's micro-step count so its slowest member finishes in time.
 
     `steps` is the VRAM-based count.  The budget is STEP_BUDGET_FRACTION x POOL_COMPLETE_S of
     training; a member fits floor(budget_s x tok_s / tokens per micro-step) micro-steps, and
-    the pool takes the smallest fit.  tok_s is the member's measured rate, or the assumed
-    UNMEASURED_TOK_S when it sent none (see _effective_tok_s).  A capped count is rounded
-    down to whole accumulation windows (the client scales every micro-step by 1/accum, so a
-    partial last window would be an under-weighted optimizer step) and never drops below two
-    optimizer steps.  The result is never above `steps`.
+    the pool takes the smallest fit.  tok_s is the member's measured rate for the pool's
+    `precision` ('bf16' or 'fp32'), or the assumed UNMEASURED_TOK_S when it sent none (see
+    _effective_tok_s).  A capped count is rounded down to whole accumulation windows (the
+    client scales every micro-step by 1/accum, so a partial last window would be an
+    under-weighted optimizer step) and never drops below two optimizer steps.  The result is
+    never above `steps`.
     Returns (steps, tok/s of the binding member or None, binding rate was assumed,
     note for the pacing log).
     """
@@ -3291,7 +3341,7 @@ def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, 
     fit, tok_s, assumed = None, None, False
     for c in clients:
         hw = client_hardware.get(c) or {}
-        rate, is_assumed = _effective_tok_s(hw)
+        rate, is_assumed = _effective_tok_s(hw, precision)
         if not rate: continue
         # Strict mode trains every member at TARGET_BATCH_SIZE; per_client_bs (0) at its own bs.
         bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
@@ -3319,16 +3369,16 @@ def _round_time_left_s() -> float:
     except Exception:
         return float("inf")
 
-def _round_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, str]:
+def _round_step_cap(pool_id: str, clients: list, steps: int, precision: Optional[str] = None) -> Tuple[int, str]:
     """Cut a pool's micro-steps so its training ends before the round does.
 
     The completion deadline (75 min) and the round boundary are two different clocks, and a
     pool that respects the first can still cross the second: the watchdog force-completes it
     with one delta and the cross-check discards both.  Sizing the pool to the time left, minus
     the upload margin, is what keeps a duo alive across a round end.  Rates are effective
-    rates (_effective_tok_s): an unmeasured member binds at the assumed UNMEASURED_TOK_S
-    instead of being ignored, so conversion to seconds always has a rate unless the
-    assumption is configured off.
+    rates (_effective_tok_s for the pool's precision): an unmeasured member binds at the
+    assumed UNMEASURED_TOK_S instead of being ignored, so conversion to seconds always has a
+    rate unless the assumption is configured off.
     """
     left_raw = _round_time_left_s()
     if not math.isfinite(left_raw):
@@ -3337,7 +3387,7 @@ def _round_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, str]:
     if left <= 0: return 0, f", round closes in {left_raw / 60:.0f} min"
     rate, rate_assumed = None, False
     for c in clients:
-        r, is_assumed = _effective_tok_s(client_hardware.get(c) or {})
+        r, is_assumed = _effective_tok_s(client_hardware.get(c) or {}, precision)
         if r and (rate is None or r < rate): rate, rate_assumed = r, is_assumed
     if not rate: return steps, ""
     bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int((client_hardware.get(clients[0]) or {}).get("bs") or 1))
@@ -3366,11 +3416,12 @@ def _activate_pool(pool: dict):
     scaled_steps = int(BASE_STEPS * hw_multiplier)
     target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
     vram_steps = target_steps
-    target_steps, slowest_tok_s, tok_s_assumed, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps)
+    pool_autocast = _pool_target_autocast(pool)
+    target_steps, slowest_tok_s, tok_s_assumed, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     # Then the round boundary, and this must happen BEFORE a chunk is taken: a pool that
     # cannot finish inside the round must not consume a chunk or open a task.
     pre_round_steps = target_steps
-    target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps)
+    target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     step_note += round_note
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
     if target_steps <= 0 or (target_steps < pre_round_steps and target_steps < 2 * accum):
@@ -3383,7 +3434,6 @@ def _activate_pool(pool: dict):
         chunk_idx = data_position["currentChunkIdx"]
         _advance_chunk_pointer()
         save_dataset_state()
-    pool_autocast = _pool_target_autocast(pool)
     pool_optimizer = _pool_target_optimizer(pool)
     pool_warmup = _pool_target_warmup_steps(pool)
     pool_lr = _pool_target_lr(pool)
@@ -4187,6 +4237,7 @@ def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optio
         pid = pool["pool_id"]
         pool["clients"].remove(client_key)
         pool.setdefault("left", []).append(client_key)
+        pool.setdefault("left_why", {})[client_key] = "released"
         if client_pool_map.get(client_key) == pid: client_pool_map.pop(client_key, None)
         if ORCH is not None:
             try: ORCH.scheduling.leave_pool(pid, client_key)
@@ -4194,6 +4245,7 @@ def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optio
         log.info(f"↩️ {client_key}: handed task {task_id} back, leaving pool {pid} "
                  f"({len(pool['deltas'])} delta(s) in, {len(pool['clients'])} member(s) left)")
         if not pool["clients"] and not pool["deltas"]:
+            _note_pool_end(pool, "abandoned", now)
             pools.pop(pid, None)
             _persist_pool_removed(pid)
             return "released", None
@@ -4229,7 +4281,7 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     _lr = pool.get("target_lr")
     if _lr is not None and abs(float(_lr) - LEGACY_CLIENT_LR) > 1e-12 and not hw.get("supports_target_lr"):
         return False
-    tok_s = hw.get("tok_s")
+    tok_s = _measured_tok_s(hw, pool.get("target_autocast"))
     if not tok_s: return False   # unmeasured: no way to tell whether it makes the deadline
     bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
     need_s = (int(pool.get("target_steps") or 0) * bs * MODEL_CONFIG["maxSeqLen"] / tok_s
@@ -4738,10 +4790,12 @@ def _pool_cleanup_tick():
                              f"polling: {[c[:32] for c in silent]}")
                     pool["clients"] = [c for c in pool["clients"] if c not in silent]
                     pool.setdefault("left", []).extend(silent)
+                    pool.setdefault("left_why", {}).update(dict.fromkeys(silent, "silent"))
                     for c in silent:
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                     if "rescue" in pool and not pool["clients"] and not pool["deltas"]:
                         log.info(f"🧹 Pool {pid}: every member gone and no delta — dropping it and its rescue seat")
+                        _note_pool_end(pool, "abandoned", now)
                         pools.pop(pid, None)
                         _persist_pool_removed(pid)
                         continue
@@ -4762,6 +4816,7 @@ def _pool_cleanup_tick():
                         else:
                             log.warning(f"🧹 Rescue of pool {pid} expired with no delta — "
                                         f"releasing {len(pool['clients'])} client(s)")
+                            _note_pool_end(pool, "released", now)
                             for c in pool["clients"]:
                                 if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                             pools.pop(pid, None)
@@ -5843,7 +5898,7 @@ def round_watchdog():
                             pool = pools[pid]
                             should_drop = (pool["status"] == "forming" or (pool["status"] == "training" and len(pool["deltas"]) == 0))
                             if should_drop:
-                                if pool["status"] == "training": _note_pool_end(pool, "dropped")
+                                if pool["status"] == "training": _note_pool_end(pool, "dropped", missing="roundEnded")
                                 for p in pool.get("deltas", {}).values():
                                     try: os.remove(p)
                                     except Exception: pass
@@ -5853,7 +5908,7 @@ def round_watchdog():
                     for p in to_force:
                         log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
                         _complete_pool_sync(p)
-                        _note_pool_end(p, p.get("outcome") or "failed")
+                        _note_pool_end(p, p.get("outcome") or "failed", missing="roundEnded")
                     with pool_lock:
                         ready = list(ready_pools); ready_pools.clear()
                         if ready:
@@ -6508,6 +6563,22 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
 def _free_disk_bytes() -> int:
     try: return shutil.disk_usage(str(CHECKPOINT_DIR)).free
     except Exception: return 1 << 60
+# Direct uploads in flight per sender (account id, or address for anonymous peers). Only touched
+# from submit_delta on the event loop, so it needs no lock.
+_DIRECT_UPLOADS: Dict[str, int] = {}
+
+def _take_direct_upload_slot(sender: str) -> bool:
+    cap = HARDEN["DIRECT_UPLOADS_PER_SENDER"]
+    n = _DIRECT_UPLOADS.get(sender, 0)
+    if cap > 0 and n >= cap: return False
+    _DIRECT_UPLOADS[sender] = n + 1
+    return True
+
+def _give_direct_upload_slot(sender: str) -> None:
+    n = _DIRECT_UPLOADS.get(sender, 0) - 1
+    if n > 0: _DIRECT_UPLOADS[sender] = n
+    else: _DIRECT_UPLOADS.pop(sender, None)
+
 def _check_upload_capacity():
     if _free_disk_bytes() < HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
         raise HTTPException(status_code=503, detail="Storage full, try later", headers={"Retry-After": "600"})
@@ -7574,28 +7645,15 @@ def _legacy_cross_check_cohort(paths: List[str], model_size: int):
                             f"ratio {norm_ratio:.2f} > {N2_MAX_NORM_RATIO:.1f} or "
                             f"cos {cos:.3f} < {N2_MIN_COS:.2f}) — DISCARDING BOTH")
                 return [], [], [], [d.path for d in dfs] + unreadable
-        except Unmeasurable as e:
-            log.warning(f"⚠️ Cross-check: {e} — accepting all {len(dfs)} deltas on token weights; "
-                        f"a cohort the coordinator cannot measure must not be discarded on a "
-                        f"distance it never computed")
-            toks = [max(1, d.tokens) for d in dfs]; tot = sum(toks)
-            return [d.path for d in dfs], [t / tot for t in toks], [], unreadable
         except Exception as e:
             log.error(f"n=2 distance check failed: {e}")
             return [], [], [], [d.path for d in dfs] + unreadable
         return [d.path for d in dfs], weights, [], unreadable
     try:
         dist_sq, bad, sq_norms = streaming_pairwise_sq_l2(dfs, max_ram_bytes=HARDEN["KRUM_RAM_BYTES"])
-    except Unmeasurable as e:
-        log.warning(f"⚠️ Cross-check: {e} — falling back to token weights")
-        toks = [max(1, d.tokens) for d in dfs]
-        total = sum(toks)
-        return [d.path for d in dfs], [t/total for t in toks], [], unreadable
     except Exception as e:
-        log.error(f"Cross-check distance computation failed: {e}; falling back to token-weight")
-        toks = [max(1, d.tokens) for d in dfs]
-        total = sum(toks)
-        return [d.path for d in dfs], [t/total for t in toks], [], unreadable
+        log.error(f"Cross-check distance computation failed: {e}, discarding all {len(dfs)}")
+        return [], [], [], [d.path for d in dfs] + unreadable
     good = [i for i in range(len(dfs)) if not bad[i]]
     bad_idx = [i for i in range(len(dfs)) if bad[i]]
     for i in bad_idx: log.warning(f"🚩 Cross-check: NaN/Inf in delta {dfs[i].path}")
@@ -8074,7 +8132,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
 
 # ============ FASTAPI + /fl/* ENDPOINTS ============
 limiter = Limiter(key_func=get_remote_address)
-app = FastAPI(title="CrowdGPT Continuous FL Coordinator (v2.3)")
+app = FastAPI(title="CrowdGPT Continuous FL Coordinator", version=SERVER_VERSION)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 @app.middleware("http")
@@ -8118,13 +8176,22 @@ def _refusal_detail(response) -> str:
         return ""
 
 
+_PEER_KEY_IN_TEXT = re.compile(r"\b(ip|user):[^\s)]+")
+_UUID_IN_TEXT = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+
+def _public_refusal_detail(detail: str) -> str:
+    """A refusal reason as /fl/round_status may show it. That route answers anyone, and a ban
+    reason names the peer: `client banned (ip:<address>)`, `account suspended (<uuid>)`."""
+    return _UUID_IN_TEXT.sub("<id>", _PEER_KEY_IN_TEXT.sub(r"\1:<hidden>", detail))
+
+
 @app.middleware("http")
 async def _count_refusals(request: Request, call_next):
     response = await call_next(request)
     if response.status_code < 400 or not request.url.path.startswith("/fl/"):
         return response
     try:
-        detail = _refusal_detail(response)
+        detail = _public_refusal_detail(_refusal_detail(response))
         key = f"{request.url.path}|{response.status_code}|{detail}"
         with _REFUSED_LOCK:
             n = _REFUSED.get(key, 0) + 1
@@ -8317,7 +8384,7 @@ def get_round_status(request: Request):
         refusals = dict(sorted(_REFUSED.items(), key=lambda kv: -kv[1])[:20])
     dense_senders = sorted(_dense_liars_snapshot(_DENSE_LIAR_TTL_S).items(),
                            key=lambda kv: kv[1])[:20]
-    dense_senders = [(k, int(age)) for k, age in dense_senders]
+    dense_senders = [(PUB.who(k), int(age)) for k, age in dense_senders]   # anonymous / salted name, never the key
     return {"current_round": round_state["current_round"], "round_elapsed_hours": round_elapsed_hours,
         "max_round_hours": client_max_round, "round_duration_hours": round_state["round_duration_hours"],
         "clients_in_round": len(round_state["participating_clients"]),
@@ -8375,6 +8442,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "vram_gb":   float(request.headers.get("X-Client-Vram-Gb")   or 0.0),
         # Measured training throughput; None from clients that do not send it (or send junk).
         "tok_s":     _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec")),
+        "tok_s_bf16": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Bf16")),
+        "tok_s_fp32": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Fp32")),
         "gpu":       request.headers.get("X-Client-Gpu-Name")      or "",
         "autocast": (request.headers.get("X-Client-Autocast")   or "any").lower(),
         "optim":    (request.headers.get("X-Client-Optim")      or "any").lower(),
@@ -8525,6 +8594,17 @@ async def submit_delta(request: Request):
     _capture_client_key(client_key, request)
     active_clients[client_key] = time.time()
     _check_upload_capacity()
+    # The ticket is inside the body, so it can only be checked once the whole body is on disk.
+    # Admit before reading: refuse an oversized body from its Content-Length, and cap the direct
+    # uploads one sender holds at once. The client switches to the chunked path on 413/429.
+    try: declared = int(request.headers.get("content-length") or 0)
+    except ValueError: declared = 0
+    if declared > MAX_DIRECT_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
+    sender = _user_id_from_key(client_key) or client_ip
+    if not _take_direct_upload_slot(sender):
+        raise HTTPException(status_code=429, detail="Too many direct uploads at once; use /fl/submit/init",
+                            headers={"Retry-After": "30"})
     temp_compressed = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz") as tmp_file:
@@ -8542,6 +8622,7 @@ async def submit_delta(request: Request):
         if size == 0: raise HTTPException(status_code=400, detail="Empty upload")
         return await _run_upload(_guarded_process, temp_compressed, client_ip, client_key, request, None)
     finally:
+        _give_direct_upload_slot(sender)
         if temp_compressed and os.path.exists(temp_compressed):
             try: os.unlink(temp_compressed)
             except Exception: pass
@@ -9964,6 +10045,7 @@ async def health():
     """
     return {
         "status": "ok",
+        "version": SERVER_VERSION,
         "round": int(round_state.get("current_round", 0) or 0),
         "aggregating": bool(round_state.get("is_aggregating", False)),
         "uptimeSeconds": round(time.time() - _STARTED_AT, 1),
@@ -9992,7 +10074,8 @@ def get_stats(request: Request):
             "readyPools": len(ready_pools)}
         mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values(), client_hardware)
         mm["poolTimes"] = _pool_times_summary()
-    return {"totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
+    return {"serverVersion": SERVER_VERSION,
+        "totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],
         "trainingLossChange": training_loss_change, "yourContribution": your_contribution,
         "activeNow": active_gpus, "totalSteps": global_stats["totalSteps"], "globalStep": weight_state.step,

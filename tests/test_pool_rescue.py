@@ -183,7 +183,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pool_stability_and_matchmaking as _mm_tests  # noqa: E402
 
 A, B, C = "user:aaa:dev:x", "user:bbb:dev:y", "user:ccc:dev:y"
-TAKE = ("_rescue_seat_fits", "_take_rescue_seat", "_pools_compatible", "_norm_opt",
+TAKE = ("_measured_tok_s", "_rescue_seat_fits", "_take_rescue_seat", "_pools_compatible", "_norm_opt",
         "_client_opt_caps", "_pool_contains_same_actor", "_user_id_from_key", "_client_ip_for",
         "_hw_signature", "_gpu_arch_class", "_gpu_card_class")
 
@@ -264,6 +264,24 @@ class TakeSeatTests(unittest.TestCase):
         self.ns["client_hardware"][C]["tok_s"] = 100.0
         self._assert_not_taken()
 
+    def test_rescue_uses_per_precision_throughput(self):
+        # 232 steps x 4096 = 950,272 tokens; deadline_in=900 s (600 s after 300 s margin)
+        # needs > 1,584 tok/s.
+        self.p1["rescue"]["deadline"] = self.now + 900
+        # fp32 seat: bf16 is fast (5000), fp32 is slow (800) -> refused.
+        self.ns["client_hardware"][C].update(tok_s=800.0, tok_s_bf16=5000.0, tok_s_fp32=800.0)
+        self._assert_not_taken()
+        # fp32 seat with bf16-only measurement (fp32 unmeasured) -> refused safely.
+        self.ns["client_hardware"][C].update(tok_s=5000.0, tok_s_bf16=5000.0, tok_s_fp32=None)
+        self._assert_not_taken()
+        # bf16 seat: bf16=5000 fits even though legacy tok_s / fp32=800 would not.
+        for k in (A, C):
+            self.ns["client_hardware"][k].update(autocast="bf16", gpu="RTX 4080", compute_cap="sm_89")
+        self.p1["hardware_sig"] = self.ns["_hw_signature"](A)
+        self.p1["target_autocast"] = "bf16"
+        self.ns["client_hardware"][C].update(tok_s=800.0, tok_s_bf16=5000.0, tok_s_fp32=800.0)
+        self.assertIs(self._take(), self.p1)
+
     def test_refuses_other_backend(self):
         self.ns["client_hardware"][C]["backend"] = "ROCM"
         self._assert_not_taken()
@@ -333,7 +351,7 @@ class MatchmakeHookTests(unittest.TestCase):
                       MODEL_CONFIG={"maxSeqLen": 2048}, math=math, weight_state=WeightState(step=100),
                       CROWDGPT_MAX_STALE_STEPS=64, LEGACY_CLIENT_LR=1e-4)
             ns["MATCHMAKING"].update(RESCUE_ENABLED=True, RESCUE_DL_MARGIN_S=300)
-            _load(("_rescue_seat_fits", "_take_rescue_seat"), ns)
+            _load(("_measured_tok_s", "_rescue_seat_fits", "_take_rescue_seat"), ns)
         now = time.time()
         ns["client_hardware"][A] = _hw("1.1.1.1")
         ns["client_hardware"][C] = _hw("3.3.3.3")
@@ -385,7 +403,8 @@ class CleanupTickTests(unittest.TestCase):
                  _spawn_pool_completion=self.spawned.append,
                  _persist_pool_removed=lambda pid: None,
                  _persist_pool_verdicts=lambda pool, survivors: None,
-                 _note_pool_end=lambda pool, outcome, now=None: None)
+                 _note_pool_end=lambda pool, outcome, now=None: self.ended.append(outcome))
+        self.ended = []
         self.ns = _load(("_pool_cleanup_tick", "_maybe_complete_pool", "_rescue_deadline",
                          "_open_rescue_seat", "_after_member_left", "_pub_pool_result"), ns)
         self.now = time.time()
@@ -416,6 +435,12 @@ class CleanupTickTests(unittest.TestCase):
         self.assertEqual(p["rescue"]["reason"], "silent")
         self.assertEqual(p["status"], "training")
         self.assertEqual(self.spawned, [])
+
+    def test_silent_member_is_marked_silent(self):
+        p = self._add(["a", "b"], ["a"])
+        self._seen("a", 10); self._seen("b", 1000)
+        self.ns["_pool_cleanup_tick"]()
+        self.assertEqual(p["left_why"], {"b": "silent"})
 
     def test_silent_member_old_rule_when_not_eligible(self):
         self.ns["MATCHMAKING"]["RESCUE_ENABLED"] = False
@@ -470,6 +495,7 @@ class CleanupTickTests(unittest.TestCase):
         self.assertNotIn("a", self.ns["client_pool_map"])
         self.assertNotIn("b", self.ns["client_pool_map"])
         self.assertEqual(self.spawned, [])
+        self.assertEqual(self.ended, ["released"])
 
     def test_open_seat_survives_a_member_going_silent(self):
         # Deadline seat still open, then the slow member disappears: the seat stays up.
@@ -498,6 +524,8 @@ class CleanupTickTests(unittest.TestCase):
         self.ns["_pool_cleanup_tick"]()
         self.assertNotIn("p1", self.ns["pools"])
         self.assertEqual(self.spawned, [])
+        self.assertEqual(self.ended, ["abandoned"])
+        self.assertEqual(p["left_why"], {"a": "silent"})
 
     def test_restored_pool_without_base_follows_old_rule(self):
         # Pools reloaded after a restart have no base_step and no rescue state.
@@ -523,7 +551,9 @@ class ReleaseTaskTests(unittest.TestCase):
     def setUp(self):
         ns = _ns(pool_lock=threading.Lock(), pools={}, client_pool_map={},
                  round_state={"current_round": 7}, db={"tasks": {"t1": {"round": 7, "poolId": "p1"}}},
-                 _persist_pool_removed=lambda pid: None, ORCH=None)
+                 _persist_pool_removed=lambda pid: None, ORCH=None,
+                 _note_pool_end=lambda pool, outcome, now=None: self.ended.append(outcome))
+        self.ended = []
         self.ns = _load(("_release_task", "_after_member_left", "_maybe_complete_pool",
                          "_rescue_deadline", "_open_rescue_seat", "_pool_deadline"), ns)
         self.now = time.time()
@@ -543,6 +573,7 @@ class ReleaseTaskTests(unittest.TestCase):
         self.assertEqual(self.p1["left"], ["b"])
         self.assertEqual(self.p1["rescue"]["reason"], "released")
         self.assertEqual(self.p1["status"], "training")
+        self.assertEqual(self.p1["left_why"], {"b": "released"})
 
     def test_release_before_any_delta_opens_seat_too(self):
         self.assertEqual(self._release(), ("released", None))
@@ -553,6 +584,7 @@ class ReleaseTaskTests(unittest.TestCase):
         self.p1["clients"] = ["b"]
         self.assertEqual(self._release(), ("released", None))
         self.assertNotIn("p1", self.ns["pools"])
+        self.assertEqual(self.ended, ["abandoned"])
 
     def test_release_after_submit_refused(self):
         self.p1["deltas"] = {"b": "pb"}
