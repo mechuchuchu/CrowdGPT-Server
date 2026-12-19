@@ -162,6 +162,7 @@ from coordinator.config import (
     _env_float, _env_int, _parse_cidrs, load_cross_check, load_hardening,
     load_matchmaking, load_pool_bf16,
 )
+from coordinator.state.aggregation import DeltaPins
 from coordinator.hardware import (
     _force_fp32_arch, _gpu_arch_class, _gpu_card_class, _infer_compute_cap,
     _infer_xpu_family, _pool_hardware_breakdown,
@@ -1605,8 +1606,10 @@ def _restore_agg_queue() -> int:
 
 def _clear_pending_deltas() -> None:
     """Delete the stored deltas of a round that was not restored, except the queued ones."""
+    with pool_lock:
+        protected = _delta_pins.snapshot()
     for f in DELTA_TEMP_DIR.glob("*.bin"):
-        if str(f) not in _inflight_agg_deltas: f.unlink()
+        if str(f) not in protected: f.unlink()
 
 def _ticket_key(client_key: str, task_id: str) -> str:
     return f"{client_key}|{task_id}"
@@ -2176,10 +2179,6 @@ weights_lock = threading.RLock()
 # norm are taken in separate locked blocks, so two interleaved aggregations would compare the
 # norm across each other's writes and trip the sanity gate at random.  One serialisation point.
 _apply_lock = threading.Lock()
-# Delta files currently popped out of `pools` / `ready_pools` and queued for or inside
-# `apply_round_aggregation()`. Protected by `pool_lock` so `_cleanup_tick()` (every 60s)
-# cannot unlink >30-min-old Peer-1 delta files while an online pool waits behind `_apply_lock`.
-_inflight_agg_deltas: Dict[str, int] = {}
 # Coalescing queue for online pools waiting behind `_apply_lock` (protected by `pool_lock`).
 # Drained in bounded batches of ONLINE_AGG_MAX_BATCH so bursts never build multi-hour backlogs.
 _online_agg_queue: List[dict] = []
@@ -2187,22 +2186,14 @@ _online_agg_queue: List[dict] = []
 
 def _protect_agg_deltas(entries) -> None:
     """Pin delta paths handed to apply_round_aggregation against orphan cleanup (hold pool_lock)."""
-    for entry in (entries or ()):
-        for item in entry.get("deltas", ()):
-            p = str(item[0])
-            _inflight_agg_deltas[p] = _inflight_agg_deltas.get(p, 0) + 1
+    _delta_pins.protect(entries)
 
 
 def _release_agg_deltas(entries) -> None:
     """Unpin delta paths after apply_round_aggregation completes (hold pool_lock)."""
-    for entry in (entries or ()):
-        for item in entry.get("deltas", ()):
-            p = str(item[0])
-            cnt = _inflight_agg_deltas.get(p, 0) - 1
-            if cnt <= 0:
-                _inflight_agg_deltas.pop(p, None)
-            else:
-                _inflight_agg_deltas[p] = cnt
+    _delta_pins.release(entries)
+
+
 # Weight streams in flight.  In round mode the base never moved during a round, so a stream
 # could not be torn; online, an update landing mid-stream would give a client half-old,
 # half-new weights.  An online update waits for this to reach zero (bounded, see below).
@@ -2227,6 +2218,7 @@ pools: Dict[str, dict] = {}
 client_pool_map: Dict[str, str] = {}
 ready_pools: List[dict] = []
 pool_lock = threading.RLock()
+_delta_pins = DeltaPins()  # Shared by online and round aggregation under pool_lock.
 
 # ============ AUTH ============
 users_db = {"users": {}, "tokens": {}}
@@ -5828,7 +5820,7 @@ def _sweep_orphans():
         for e in ready_pools:
             for item in e.get("deltas", []):
                 live.add(str(item[0]))
-        live.update(_inflight_agg_deltas.keys())
+        live.update(_delta_pins.snapshot())
     n = 0
     for pat in ("merged_*.bin", "tmp_*.bin"):
         for f in DELTA_TEMP_DIR.glob(pat):
@@ -5944,7 +5936,7 @@ def _cleanup_tick():
         for _e in ready_pools:
             for _it in _e.get("deltas", []):
                 _live.add(str(_it[0]))
-        _queued = set(_inflight_agg_deltas)      # can wait longer than 5 h behind a backlog
+        _queued = _delta_pins.snapshot()      # can wait longer than 5 h behind a backlog
     _tn = time.time()
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:

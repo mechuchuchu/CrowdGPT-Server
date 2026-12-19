@@ -33,7 +33,7 @@ the HTTP app or initialize persistent storage.
 | `load_pool_bf16()` | `POOL_BF16` | The default `arch` mode groups clients by architecture and compute capability. |
 | `load_matchmaking()` | `MATCHMAKING` | Pool size, deadlines, throughput estimates and overflow settings use the existing pool policy. |
 
-The server still owns the mutable dictionaries, hardware registry, waiting
+The server still owns the settings dictionaries, hardware registry, waiting
 clients and pool locks. Calling a loader again does not update a running
 server. Hardware helpers only inspect the arguments they receive. The
 reported compute capability takes precedence over a name-based fallback.
@@ -60,12 +60,18 @@ finite values and applies row limits before committing the delta.
 
 ## State and concurrency
 
-The application still owns the queues, files and locks. Preserve these
-invariants when extracting upload or aggregation services.
+[DeltaPins](../coordinator/state/aggregation.py) owns reference counts for
+queued and running delta files. The server creates one instance after
+`pool_lock` and shares it across restart recovery, online completion and
+the round watchdog. The caller holds the lock when protecting or releasing
+a batch. Cleanup snapshots protected paths under that lock and scans files
+afterwards. Releasing the last reference restores the normal age rules.
+
+The application still owns the queues, files and locks.
 
 - Acquire nested locks in the order `pool_lock`, `shard_lock`, `weights_lock`.
 - Keep the before and after norm checks inside the same `_apply_lock` scope.
-- Protect `_online_agg_queue` and `_inflight_agg_deltas` with `pool_lock`.
+- Protect `_online_agg_queue` and `_delta_pins` with `pool_lock`.
   Cleanup must preserve files until aggregation releases them.
 - Keep checks for expired tasks and pool membership at the commit boundary.
   An earlier upload reservation cannot guarantee current membership.

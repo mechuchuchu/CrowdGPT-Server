@@ -19,6 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from coordinator.state.aggregation import DeltaPins
 from orchestrator import Orchestrator  # noqa: E402
 
 TREE = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
@@ -45,7 +46,7 @@ class Server:
             "ORCH": self.orch, "DELTA_TEMP_DIR": self.deltas, "global_step": step,
             "pool_lock": threading.Lock(), "_apply_lock": threading.Lock(),
             "pools": {}, "ready_pools": [], "client_pool_map": {},
-            "_inflight_agg_deltas": {}, "_online_agg_queue": [],
+            "_delta_pins": DeltaPins(), "_online_agg_queue": [],
             "ONLINE_AGG_MAX_BATCH": max_batch, "CROWDGPT_AGG_MODE": "online",
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2}, "POWER": {"SOLO_WEIGHT": 0.5},
             "POWER_POOL_ID": "power_solo", "MODEL_SIZE": 16,
@@ -125,7 +126,7 @@ def test_waiting_pools_are_applied_after_a_restart(boot):
     after.ns["_drain_online_agg_queue"]()
 
     assert after.applied == [["p1", "p2", "p3"]]
-    assert after.queue == [] and after.ns["_inflight_agg_deltas"] == {}
+    assert after.queue == [] and after.ns["_delta_pins"].snapshot() == set()
 
 
 def test_restored_entry_is_the_entry_that_was_queued(boot):

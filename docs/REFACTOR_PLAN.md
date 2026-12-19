@@ -2,10 +2,10 @@
 
 ## Resume here
 
-**Checkpoint after Phase 2, 2026-12-18.** The next implementation task is
-**Phase 3A in CrowdGPT-Server**. Add regression tests for delta file lifetime
-before moving any locks or changing who owns the queue. No Phase 3 production
-code has been written at this checkpoint.
+**Checkpoint after Phase 3A, 2026-12-19.** Next is **Phase 3B in
+CrowdGPT-Server**. Test bounded FIFO batches before moving the online
+queue into `coordinator/state/aggregation.py`. Keep the client unchanged
+as the compatibility reference during server state extraction.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -26,7 +26,7 @@ because the line numbers will change.
 
 Merged client `dfea3e2` and server `987f508` into the respective
 `code_seperate` branches. The pre-merge checkpoints are `b65d209` and
-`d5be5f6`. Phase 3A is still next. No queue or lock ownership changed.
+`d5be5f6`. No queue or lock ownership changed.
 
 The AMD display labels use the hardware registry passed by the server.
 DirectML names stay out of matchmaking. The server supplies its configured
@@ -67,7 +67,7 @@ Git objects or a source backup as well.
 | 0 | Establish baseline tests and wire comparisons | Initial checks done. Expand fixtures with each extraction. |
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
-| 3 | Give server state explicit owners and preserve synchronization | **Next** |
+| 3 | Give server state explicit owners and preserve synchronization | 3A complete, 3B next |
 | 4 | Separate task downloads, uploads, validation and commit | Planned |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
@@ -152,40 +152,24 @@ full-suite baseline for Phase 3. The optional
 configurations covering 62 keys matched the old settings in a one-off
 comparison. The temporary comparison script is outside Git.
 
-## Phase 3A — first change to implement
+## Phase 3A — delta file lifetime
 
-Start with the smallest piece of aggregation state, the reference counts for
-delta files. This affects both online and round-based training.
+The pre-change server revision was `16c6eed`. Regression tests and the
+rollback setup fix are in `1af512c`. A failed rollback checkpoint previously
+left the round's delta paths pinned. The watchdog now releases them in
+the same finally block as an apply failure. The error still reaches the
+existing log and round recovery handler.
+
+`DeltaPins` owns the counts. Tests that extract server functions inject a
+fresh instance per namespace. The cleanup tick, orphan sweep and startup
+cleanup take snapshots under `pool_lock`. No second mapping, new lock,
+queue change, persistence change or weight update was introduced.
+The isolated Python 3.12 CPU run passed 51 focused tests and 613 full-suite
+tests with one skip. Live training and production recovery were not run.
 
 ```bash
-git grep -nE '_inflight_agg_deltas|_online_agg_queue|_protect_agg_deltas|_release_agg_deltas' -- server.py tests
-python -m pytest -q tests/test_agg_queue_persistence.py tests/test_online_cleanup_and_wte_momentum.py tests/test_restart_drill.py
+python -m pytest -q tests/test_delta_pins.py tests/test_agg_queue_persistence.py tests/test_online_cleanup_and_wte_momentum.py tests/test_restart_drill.py tests/test_state_safety.py
 ```
-
-1. Inventory every reader, writer, reset and test that replaces a dictionary.
-   Include `_clear_pending_deltas`, cleanup, stats, the round watchdog and
-   restart recovery. Several tests extract functions from the AST of
-   `server.py`. Move those tests to direct imports or inject the new helper
-   explicitly. Keep the lock and file lifetime assertions.
-2. Add tests before the move. Pin the same path twice, release it once and
-   confirm it survives cleanup. Release again and confirm it becomes eligible
-   under the normal age rules. Test an empty batch and two independent
-   instances. Use temporary files and events to coordinate threads.
-3. Introduce `coordinator/state/aggregation.py` with a small owner for the
-   counts. Start with the existing mapping and existing `pool_lock`. Preserve
-   the caller-held lock convention and the original helper signatures through
-   adapters. The lock is currently defined after the helper functions.
-   Construct the owner only after its dependencies exist.
-4. Verify every cleanup reader observes the same mapping. A cached reference
-   becomes stale if a test or reset path rebinds the global. Migrate those
-   callers together. Do not maintain a second synchronized copy.
-5. Test a forced exception inside aggregation. Check that protected paths are
-   released by the same cleanup path and the original error remains visible.
-   Keep persistence, queue order and weight arithmetic unchanged in this step.
-
-**Exit condition:** the owner can be exercised without importing FastAPI or
-opening SQLite. A second holder prevents early unlink. Both aggregation
-paths release their references. All previous queue and cleanup tests pass.
 
 ## Phase 3B–3E — remaining state ownership
 
@@ -195,6 +179,13 @@ paths release their references. All previous queue and cleanup tests pass.
 | 3C | `state/tasks.py`, `state/pools.py` | Trace `db`, `round_state`, `pools`, `ready_pools`, `client_pool_map` and waiters. Test membership, expiry, rescue, round reset and restored tickets. |
 | 3D | `state/weights.py` | Track global weights, Engram weights, step and snapshot references. A held snapshot must remain readable across publication and eviction. Avoid tensor copies. |
 | 3E | `state/uploads.py`, `runtime.py` | Group session state with its existing synchronization and assemble the owners once. Verify concurrent finalize, cancellation, cleanup and restart. |
+
+### Start Phase 3B
+
+Trace `_online_agg_queue` in restore, pool completion, draining and stats.
+Test empty, partial, exact-limit and multi-batch drains with distinct pool
+IDs. Verify that popping a batch leaves its files protected until persistence
+finishes. Keep the drainer and its lock boundaries in `server.py`.
 
 ### Ordering that must survive every slice
 

@@ -31,6 +31,7 @@ TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+from coordinator.state.aggregation import DeltaPins
 import outer_step  # noqa: E402
 
 try:
@@ -106,7 +107,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "shard_lock": threading.RLock(),
             "pools": {},
             "ready_pools": [],
-            "_inflight_agg_deltas": {},
+            "_delta_pins": DeltaPins(),
             "round_state": {"is_aggregating": False},
             "_auth_rate_lock": threading.Lock(),
             "_register_attempts": {}, "_login_attempts": {},
@@ -181,7 +182,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             observed = []
 
             def fail(batch):
-                observed.append((str(path) in ns["_inflight_agg_deltas"],
+                observed.append((str(path) in ns["_delta_pins"].snapshot(),
                                  ns["_apply_lock"].locked(), ns["pool_lock"].locked()))
                 raise RuntimeError("round apply failed")
 
@@ -200,7 +201,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             else:
                 self.assertIn("Aggregation Failed: rollback setup failed", logs.output[0])
                 self.assertEqual(observed, [])
-            self.assertFalse(ns["_inflight_agg_deltas"])
+            self.assertFalse(ns["_delta_pins"].snapshot())
 
     def test_cleanup_tick_preserves_old_inflight_delta_and_deletes_orphan(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,7 +225,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
 
             with ns["pool_lock"]:
                 ns["_release_agg_deltas"]([entry])
-            self.assertEqual(ns["_inflight_agg_deltas"], {})
+            self.assertEqual(ns["_delta_pins"].snapshot(), set())
 
             ns["_cleanup_tick"]()
             self.assertFalse(pinned.exists(), "released >30m delta should be cleaned up")
@@ -249,11 +250,11 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             e = {"deltas": [("/tmp/delta_a.bin", 1.0)]}
             ns["_protect_agg_deltas"]([e])
             ns["_protect_agg_deltas"]([e])
-            self.assertEqual(ns["_inflight_agg_deltas"]["/tmp/delta_a.bin"], 2)
+            self.assertEqual(ns["_delta_pins"].count("/tmp/delta_a.bin"), 2)
             ns["_release_agg_deltas"]([e])
-            self.assertEqual(ns["_inflight_agg_deltas"]["/tmp/delta_a.bin"], 1)
+            self.assertEqual(ns["_delta_pins"].count("/tmp/delta_a.bin"), 1)
             ns["_release_agg_deltas"]([e])
-            self.assertNotIn("/tmp/delta_a.bin", ns["_inflight_agg_deltas"])
+            self.assertNotIn("/tmp/delta_a.bin", ns["_delta_pins"].snapshot())
 
     def test_sweep_orphans_preserves_inflight_merged_delta(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -320,7 +321,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             self.assertIn("simulated agg failure", logs.output[0])
 
             self.assertEqual(seen_p1_alive, [True], "Peer 1 >30m delta must not be deleted while queued")
-            self.assertEqual(ns["_inflight_agg_deltas"], {}, "in-flight pin must release even on exception")
+            self.assertEqual(ns["_delta_pins"].snapshot(), set(), "in-flight pin must release even on exception")
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
@@ -744,7 +745,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         apply_lock = threading.Lock()
         applied_batches = []
         pool_lock = threading.Lock()
-        inflight = {}
+        inflight = DeltaPins()
         queue = []
 
         def _fake_apply(batch):
@@ -757,7 +758,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
                 "List": List, "ORCH": None, "os": os, "time": time, "log": log,
                 "pool_lock": pool_lock, "_apply_lock": apply_lock,
                 "pools": {}, "ready_pools": [], "client_pool_map": {},
-                "_inflight_agg_deltas": inflight,
+                "_delta_pins": inflight,
                 "_online_agg_queue": queue,
                 "ONLINE_AGG_MAX_BATCH": 2,
                 "CROWDGPT_AGG_MODE": "online",
@@ -796,7 +797,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         while len(queue) < 3 and time.time() < deadline:
             time.sleep(0.01)
         self.assertEqual(len(queue), 3)
-        self.assertEqual(len(inflight), 3)
+        self.assertEqual(len(inflight.snapshot()), 3)
         apply_lock.release()
         for t in threads:
             t.join(timeout=5.0)
@@ -804,7 +805,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         self.assertEqual(sorted(len(b) for b in applied_batches), [1, 2])
         self.assertEqual(sorted(pid for b in applied_batches for pid in b), ["p_0", "p_1", "p_2"])
         self.assertEqual(queue, [])
-        self.assertEqual(inflight, {})
+        self.assertFalse(inflight.snapshot())
 
     def test_load_ema_meta_and_stream_promote_f32_into_tensor(self):
         with tempfile.TemporaryDirectory() as tmp:

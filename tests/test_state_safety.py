@@ -21,6 +21,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+from coordinator.state.aggregation import DeltaPins
 import numpy as np
 
 SERVER_PY = Path(__file__).resolve().parent.parent / "server.py"
@@ -138,7 +139,7 @@ class CleanupTest(unittest.TestCase):
             "DELTA_TEMP_DIR": _DeltaDir(), "_cleanup_expired_uploads": noop,
             "_sweep_orphans": noop, "_pool_cleanup_tick": noop,
             # _cleanup_tick sweeps orphans under pool_lock against live pools/deltas
-            "pool_lock": threading.Lock(), "pools": {}, "ready_pools": [], "_inflight_agg_deltas": {},
+            "pool_lock": threading.Lock(), "pools": {}, "ready_pools": [], "_delta_pins": DeltaPins(),
         })
 
     def test_tick_survives_delta_file_vanishing_and_expires_bans(self):
