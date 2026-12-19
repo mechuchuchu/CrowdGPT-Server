@@ -2,10 +2,10 @@
 
 ## Resume here
 
-**Checkpoint after Phase 3E, 2026-12-19.** Server state extraction is
-complete. Next is **Phase 4A in CrowdGPT**. Record task download and upload
-behavior before moving transport code. Keep the server submission path
-as the compatibility reference for these tests.
+**Checkpoint after Phase 4A, 2026-12-19.** Client transport behavior is
+recorded in `CrowdGPT/docs/TRANSPORT.md` and covered by regression tests.
+Next is **Phase 4B in CrowdGPT**. Extract retry and failover decisions first.
+Keep server submission behavior as the compatibility reference.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -68,7 +68,7 @@ Git objects or a source backup as well.
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
 | 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
-| 4 | Separate task downloads, uploads, validation and commit | 4A next |
+| 4 | Separate task downloads, uploads, validation and commit | 4A complete, client 4B next |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |
