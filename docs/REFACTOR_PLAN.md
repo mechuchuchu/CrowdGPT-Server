@@ -2,12 +2,11 @@
 
 ## Resume here
 
-**Checkpoint after Phase 4B step 2, 2026-12-19.** Client weight streams,
-resumable downloads and cache operations now live in
-`CrowdGPT/crowdgpt_client/transport/`. Next is **Phase 4B step 3 in CrowdGPT**.
-Move blocking uploads and status polling. Keep the worker lifecycle in
-the caller and compare request traces against the Phase 4A tests.
-See `CrowdGPT/docs/TRANSPORT.md` for the ownership inventory.
+**Checkpoint after Phase 4B step 3, 2026-12-19.** Blocking delta uploads
+and status polling live in `CrowdGPT/crowdgpt_client/transport/upload.py`.
+Next is **Phase 4B step 4 in CrowdGPT**. Move the background lifecycle while
+preserving the single upload slot, heartbeat progress, timing handoff,
+file cleanup and shutdown behavior. See `CrowdGPT/docs/TRANSPORT.md`.
 
 The two Git repositories are independent. Both use the branch
 `code_seperate` (spelling intentional). The table records the original phase checkpoints.
@@ -70,7 +69,7 @@ Git objects or a source backup as well.
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
 | 3 | Give server state explicit owners and preserve synchronization | Complete through 3E |
-| 4 | Separate task downloads, uploads, validation and commit | Client 4B step 2 complete |
+| 4 | Separate task downloads, uploads, validation and commit | Client 4B step 3 complete |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
 | 7 | Reduce the training round and HTTP endpoints to orchestration | Planned |
