@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from coordinator.state.weights import WeightState
 import hashlib
 import logging
 import os
@@ -41,7 +42,7 @@ class Server:
         self.completed: list = []
         self.ns = {
             "os": os, "time": time, "hashlib": hashlib, "Optional": Optional,
-            "log": logging.getLogger("test_round_restore"), "ORCH": self.orch, "global_step": step,
+            "log": logging.getLogger("test_round_restore"), "ORCH": self.orch, "weight_state": WeightState(step=step),
             "pool_lock": threading.RLock(), "shard_lock": threading.RLock(),
             "pools": {}, "client_pool_map": {}, "ready_pools": [], "task_tickets": {}, "active_clients": {},
             "db": {"tasks": {}}, "LEGACY_CLIENT_LR": 1e-4,
@@ -194,7 +195,7 @@ def test_client_in_two_pools_is_mapped_to_the_one_it_is_training_in(tmp_path):
 def _payload_ns(server: Server, hf_step: int) -> None:
     """What _build_task_payload reads besides the pool, with Hugging Face serving `hf_step`."""
     server.ns.update({
-        "_WEIGHT_SNAPSHOTS": {}, "MODEL_SIZE": 16, "ENG_PARAMS": 0, "MODEL_CONFIG": {},
+        "MODEL_SIZE": 16, "ENG_PARAMS": 0, "MODEL_CONFIG": {},
         "_build_hf_weights_metadata": lambda fmt, target_step=None: {"step": hf_step, "asked": target_step},
     })
 

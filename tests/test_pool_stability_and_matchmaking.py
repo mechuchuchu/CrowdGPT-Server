@@ -1,6 +1,7 @@
 """Regression tests for per-pool snapshot pinning, HF staleness window, and safe matchmaking fallback."""
 
 import ast
+from coordinator.state.weights import WeightState
 from coordinator import hardware
 import gc
 import logging
@@ -49,25 +50,22 @@ class SnapshotRingBufferTests(unittest.TestCase):
             "Optional": Optional, "Dict": Dict, "gc": gc, "log": log,
             "shard_lock": threading.Lock(),
             "torch": SimpleNamespace(bfloat16="bf16"),
-            "global_weights": _FakeTensor("w0"),
-            "global_engram_weights": _FakeTensor("e0"),
-            "global_step": 100,
-            "_WEIGHT_SNAPSHOT": {"model": None, "engram": None, "step": None},
-            "_WEIGHT_SNAPSHOTS": {},
+            "weight_state": WeightState(_FakeTensor("w0"), _FakeTensor("e0"), 100),
+            "_write_disk_snapshot": None, "_gc_trim": gc.collect,
             "SNAPSHOT_RING_MAX": ring_max,
             "_avail_mem_gb": lambda: mem["gb"],
             "_mem": mem,
         }
-        return _load(("_publish_weight_snapshot", "_weight_snapshot_for"), ns)
+        return _load(("_memory_snapshot", "_publish_weight_snapshot", "_weight_snapshot_for"), ns)
 
     def test_pinned_pool_snapshot_survives_online_step_advances(self):
         ns = self._make_ns(ring_max=3)
         self.assertTrue(ns["_publish_weight_snapshot"]())
-        ns["global_weights"] = _FakeTensor("w1")
-        ns["global_step"] = 101
+        ns["weight_state"].model = _FakeTensor("w1")
+        ns["weight_state"].step = 101
         self.assertTrue(ns["_publish_weight_snapshot"]())
-        ns["global_weights"] = _FakeTensor("w2")
-        ns["global_step"] = 102
+        ns["weight_state"].model = _FakeTensor("w2")
+        ns["weight_state"].step = 102
         self.assertTrue(ns["_publish_weight_snapshot"]())
 
         # Peer B downloading for a pool activated at step 100 still gets step 100!
@@ -76,39 +74,76 @@ class SnapshotRingBufferTests(unittest.TestCase):
         self.assertEqual(s100["model"].tag[0], "w0")
 
         # Advancing to step 103 evicts step 100 and falls back to latest (103)
-        ns["global_weights"] = _FakeTensor("w3")
-        ns["global_step"] = 103
+        ns["weight_state"].model = _FakeTensor("w3")
+        ns["weight_state"].step = 103
         self.assertTrue(ns["_publish_weight_snapshot"]())
-        self.assertNotIn(100, ns["_WEIGHT_SNAPSHOTS"])
-        self.assertEqual(sorted(ns["_WEIGHT_SNAPSHOTS"].keys()), [101, 102, 103])
+        self.assertNotIn(100, ns["weight_state"].snapshots)
+        self.assertEqual(sorted(ns["weight_state"].snapshots.keys()), [101, 102, 103])
         fallback = ns["_weight_snapshot_for"]("bf16", target_step=100)
         self.assertEqual(fallback["step"], 103)
 
     def test_reset_clears_stale_higher_step_snapshots(self):
         ns = self._make_ns(ring_max=3)
         ns["_publish_weight_snapshot"]()
-        ns["global_step"] = 101
+        ns["weight_state"].step = 101
         ns["_publish_weight_snapshot"]()
-        ns["global_step"] = 0
-        ns["global_weights"] = _FakeTensor("w_reset")
+        ns["weight_state"].step = 0
+        ns["weight_state"].model = _FakeTensor("w_reset")
         ns["_publish_weight_snapshot"]()
-        self.assertEqual(list(ns["_WEIGHT_SNAPSHOTS"].keys()), [0])
+        self.assertEqual(list(ns["weight_state"].snapshots.keys()), [0])
         self.assertEqual(ns["_weight_snapshot_for"]("bf16", target_step=0)["model"].tag[0], "w_reset")
+
+    def test_rollback_retires_future_steps_and_keeps_memory_reader_alive(self):
+        ns = self._make_ns()
+        state = ns["weight_state"]
+        held = ns["_weight_snapshot_for"]("bf16")
+        with state.updating(ns["shard_lock"]):
+            state.step = 80
+            state.model = _FakeTensor("restored")
+        self.assertFalse(state.snapshots)
+        self.assertEqual(held["model"].tag[0], "w0")
+        current = ns["_weight_snapshot_for"]("bf16", target_step=100)
+        self.assertEqual(current["step"], 80)
+        self.assertEqual(current["model"].tag[0], "restored")
+
+    def test_cache_hit_during_update_and_miss_after_update(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        ns = self._make_ns()
+        state = ns["weight_state"]
+        get = ns["_weight_snapshot_for"]
+        held = get("bf16", 100)
+        started = threading.Event()
+
+        def miss():
+            started.set()
+            return get("bf16", 101)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            with state.updating(ns["shard_lock"]):
+                state.step = 101
+                state.model = _FakeTensor("intermediate")
+                self.assertIs(executor.submit(get, "bf16", 100).result(timeout=2), held)
+                future = executor.submit(miss)
+                self.assertTrue(started.wait(2))
+                self.assertFalse(future.done())
+                state.model = _FakeTensor("finished")
+            self.assertEqual(future.result(timeout=2)["model"].tag[0], "finished")
 
     def test_low_ram_evicts_old_snapshots_before_failing(self):
         ns = self._make_ns(ring_max=3, mem_gb=16.0)
         ns["_publish_weight_snapshot"]()
-        ns["global_step"] = 101
+        ns["weight_state"].step = 101
         # Simulate tight RAM until old snapshot is evicted
         calls = {"n": 0}
 
         def avail():
             calls["n"] += 1
-            return 1.5 if ns["_WEIGHT_SNAPSHOTS"] else 4.0
+            return 1.5 if ns["weight_state"].snapshots else 4.0
 
         ns["_avail_mem_gb"] = avail
         self.assertTrue(ns["_publish_weight_snapshot"]())
-        self.assertEqual(list(ns["_WEIGHT_SNAPSHOTS"].keys()), [101])
+        self.assertEqual(list(ns["weight_state"].snapshots.keys()), [101])
 
 
 class TaskPayloadAndHfStalenessTests(unittest.TestCase):
@@ -127,7 +162,7 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
             "HF_REPO_ID": "org/model",
             "current_hf_revision": "abcdef123456",
             "hf_revision_global_step": 100,
-            "global_step": 103,
+            "weight_state": WeightState(step=103),
             "HF_STALE_STEPS": 0,
             "hf_info_lock": threading.Lock(),
             "hf_files_info": {
@@ -135,7 +170,7 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
                 "engram_bf16.safetensors": {"size": 50, "sha256": "b" * 64},
             },
             "_hf_resolve_url": lambda rev, fn: f"https://hf/{rev}/{fn}",
-            "_HF_REVISIONS": [], "_WEIGHT_SNAPSHOTS": {},
+            "_HF_REVISIONS": [],
         }
         _load(("_hf_metadata_from_entry", "_build_hf_weights_metadata"), ns)
         # Default HF_STALE_STEPS=0 requires exact step match
@@ -149,7 +184,7 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
         self.assertEqual(meta["step"], 100)
 
         # Lag beyond window still returns None
-        ns["global_step"] = 106
+        ns["weight_state"].step = 106
         self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16"))
 
 

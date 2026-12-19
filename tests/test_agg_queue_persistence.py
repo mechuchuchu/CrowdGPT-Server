@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from coordinator.state.weights import WeightState
 import asyncio
 import builtins
 import logging
@@ -43,7 +44,7 @@ class Server:
             "os": os, "time": time, "threading": threading, "Path": Path,
             "Dict": Dict, "List": List, "Optional": Optional,
             "log": logging.getLogger("test_agg_queue"),
-            "ORCH": self.orch, "DELTA_TEMP_DIR": self.deltas, "global_step": step,
+            "ORCH": self.orch, "DELTA_TEMP_DIR": self.deltas, "weight_state": WeightState(step=step),
             "pool_lock": threading.Lock(), "_apply_lock": threading.Lock(),
             "pools": {}, "ready_pools": [], "client_pool_map": {},
             "_delta_pins": DeltaPins(), "_online_agg_queue": OnlineAggregationQueue(),

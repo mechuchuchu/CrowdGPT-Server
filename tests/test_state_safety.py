@@ -8,6 +8,7 @@ functions with ``ast`` and run them in a namespace that stands in for the module
 Run:  python3 -m unittest discover -s tests -v
 """
 import ast
+from coordinator.state.weights import WeightState
 import gc
 import hashlib
 import json
@@ -204,7 +205,7 @@ class LoadWeightsTest(unittest.TestCase):
         self.path = Path(self.tmp.name) / "model_latest.bin"
         self.ns = _load(("load_model_weights",), {
             "np": np, "torch": _FakeTorch, "log": logging.getLogger("test"),
-            "LATEST_CHECKPOINT_FILE": self.path, "MODEL_SIZE": 4, "global_weights": None,
+            "LATEST_CHECKPOINT_FILE": self.path, "MODEL_SIZE": 4, "weight_state": WeightState(),
         })
 
     def tearDown(self):
@@ -216,12 +217,12 @@ class LoadWeightsTest(unittest.TestCase):
     def test_short_file_returns_false(self):
         np.zeros(3, dtype=np.float32).tofile(self.path)
         self.assertFalse(self.ns["load_model_weights"]())
-        self.assertIsNone(self.ns["global_weights"])
+        self.assertIsNone(self.ns["weight_state"].model)
 
     def test_good_file_returns_true(self):
         np.arange(4, dtype=np.float32).tofile(self.path)
         self.assertTrue(self.ns["load_model_weights"]())
-        self.assertEqual(list(self.ns["global_weights"]), [0, 1, 2, 3])
+        self.assertEqual(list(self.ns["weight_state"].model), [0, 1, 2, 3])
 
 
 class _Weights:
@@ -251,8 +252,8 @@ class StepCheckpointTest(unittest.TestCase):
             ns = _load(("_link_latest", "handle_checkpoints"), {
                 "os": os, "json": json, "Path": Path, "gc": gc, "datetime": datetime, "timezone": timezone,
                 "_trim_heap": lambda: 0.0, "log": logging.getLogger("test"),
-                "CHECKPOINT_DIR": ckpt, "global_step": 7, "MODEL_SIZE": 4, "ENG_PARAMS": 3,
-                "global_weights": _Weights([1, 2, 3, 4]), "global_engram_weights": _Weights([5, 6, 7]),
+                "CHECKPOINT_DIR": ckpt, "MODEL_SIZE": 4, "ENG_PARAMS": 3,
+                "weight_state": WeightState(_Weights([1, 2, 3, 4]), _Weights([5, 6, 7]), 7),
                 "LATEST_CHECKPOINT_FILE": ckpt / "model_latest.bin",
                 "ENGRAM_CHECKPOINT_FILE": ckpt / "engram_latest.bin",
                 "save_model_weights": lambda: fallback.append("model"),

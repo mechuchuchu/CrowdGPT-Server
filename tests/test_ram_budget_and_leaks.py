@@ -17,6 +17,7 @@ Covers:
 """
 
 import ast
+from coordinator.state.weights import WeightState
 import asyncio
 import gc
 import json
@@ -77,18 +78,13 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
             "os": os, "gc": gc, "json": json, "struct": struct, "secrets": secrets,
             "Path": Path, "Optional": Optional, "Dict": Dict,
             "np": np, "torch": torch, "log": log,
-            "shard_lock": threading.Lock(),
+            "shard_lock": threading.RLock(),
             "MODEL_SIZE": model_size, "ENG_PARAMS": eng_params,
             "SNAPSHOT_DIR": tmpdir / "snapshots",
             "SNAPSHOT_RING_MAX": 1,
-            "_WEIGHT_SNAPSHOT": {"model": None, "engram": None, "model_path": None,
-                                 "engram_path": None, "step": None, "refs": 0, "evicted": False},
-            "_WEIGHT_SNAPSHOTS": {},
-            "_STREAM_STEP": {},
-            "_SERVING": {"n": 0},
-            "global_step": 100,
-            "global_weights": torch.arange(1, model_size + 1, dtype=torch.float32),
-            "global_engram_weights": torch.arange(101, 101 + eng_params, dtype=torch.float32),
+            "_STREAM_STEP": {}, "_SERVING": {"n": 0}, "_gc_trim": gc.collect,
+            "weight_state": WeightState(torch.arange(1, model_size + 1, dtype=torch.float32),
+                                        torch.arange(101, 101 + eng_params, dtype=torch.float32), 100),
             "_free_disk_bytes": lambda: 100 * 1024**3,
             "_avail_mem_gb": lambda: 7.0,
             "_drop_page_cache": lambda _x: None,
@@ -96,7 +92,7 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
             "_run_bulk": _run_bulk,
         }
         return _load_server_funcs((
-            "_snapshot_unlink", "_snapshot_acquire", "_snapshot_release",
+            "_memory_snapshot", "_snapshot_release",
             "_write_bf16_tensor_to_file", "_write_disk_snapshot",
             "_restore_tensor_from_bf16_file",
             "_publish_weight_snapshot", "_release_weight_snapshot",
@@ -107,12 +103,12 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
     def test_slow_stream_survives_step_advance_without_pinning_ram_tensors(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_ns(Path(tmp))
-            w100_bytes = ns["global_weights"].to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            e100_bytes = ns["global_engram_weights"].to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+            w100_bytes = ns["weight_state"].model.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+            e100_bytes = ns["weight_state"].engram.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
 
             async def _run():
                 gen1 = ns["_stream_task_weights"]({"taskId": "t1"}, fmt="bf16", client_key="c1")
-                snap100 = ns["_WEIGHT_SNAPSHOT"]
+                snap100 = ns["weight_state"].current
                 # Disk-backed: no giant RAM tensors retained in snapshot dict
                 self.assertIsNone(snap100["model"])
                 self.assertIsNone(snap100["engram"])
@@ -131,9 +127,9 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
                 self.assertEqual(snap100["refs"], 1)
 
                 # Online aggregation fires while client c1 is still mid-download!
-                ns["global_weights"].fill_(99.0)
-                ns["global_engram_weights"].fill_(-42.0)
-                ns["global_step"] = 101
+                ns["weight_state"].model.fill_(99.0)
+                ns["weight_state"].engram.fill_(-42.0)
+                ns["weight_state"].step = 101
                 ns["_release_weight_snapshot"]()
 
                 # Evicted, but files stay alive while slow stream still holds ref
@@ -146,8 +142,8 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
                 hdr2_len = struct.unpack("<I", chunks2[0][:4])[0]
                 self.assertEqual(json.loads(chunks2[0][4:4 + hdr2_len])["globalStep"], 101)
                 body2 = b"".join(chunks2[1:])
-                w101_bytes = ns["global_weights"].to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-                e101_bytes = ns["global_engram_weights"].to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+                w101_bytes = ns["weight_state"].model.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+                e101_bytes = ns["weight_state"].engram.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
                 self.assertEqual(body2, w101_bytes + e101_bytes)
 
                 # Slow client c1 finishes downloading uncorrupted step-100 weights
@@ -163,15 +159,111 @@ class DiskBackedWeightSnapshotTests(unittest.TestCase):
 
             asyncio.run(_run())
 
+    def test_header_pins_snapshot_before_first_body_chunk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_ns(Path(tmp))
+
+            async def run():
+                stream = ns["_stream_task_weights"]({})
+                header = await anext(stream)
+                self.assertEqual(json.loads(header[4:])["globalStep"], 100)
+                old = ns["weight_state"].current
+                paths = [Path(old[k]) for k in ("model_path", "engram_path")]
+                expected = b"".join(p.read_bytes() for p in paths)
+                ns["weight_state"].step += 1
+                ns["weight_state"].model.fill_(42)
+                ns["_publish_weight_snapshot"]()
+                self.assertTrue(all(p.exists() for p in paths))
+                self.assertEqual(b"".join([chunk async for chunk in stream]), expected)
+                self.assertFalse(any(p.exists() for p in paths))
+
+            asyncio.run(run())
+
+    def test_shared_snapshot_survives_orphan_sweep_until_last_reader_closes(self):
+        import time
+        from coordinator.state.aggregation import DeltaPins
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_ns(Path(tmp))
+            ns.update(round_state={}, pool_lock=threading.Lock(), pools={}, ready_pools=[],
+                      _delta_pins=DeltaPins(), DELTA_TEMP_DIR=Path(tmp), WORK_TMP=Path(tmp),
+                      HARDEN={"MIN_FREE_DISK_TASK_BYTES": 1}, time=time)
+            _load_server_funcs(("_sweep_orphans",), ns)
+
+            async def run():
+                first, second = (ns["_stream_task_weights"]({}) for _ in range(2))
+                snap = ns["weight_state"].current
+                self.assertEqual(snap["refs"], 2)
+                await anext(first)
+                await anext(second)
+                paths = [Path(snap[k]) for k in ("model_path", "engram_path")]
+                orphan = paths[0].parent / "old.bf16"
+                orphan.write_bytes(b"orphan")
+                for path in paths + [orphan]:
+                    os.utime(path, (1, 1))
+                ns["_publish_weight_snapshot"]()  # same step, different files
+                await first.aclose()
+                ns["_sweep_orphans"]()
+                self.assertFalse(orphan.exists())
+                self.assertTrue(all(p.exists() for p in paths))
+                self.assertEqual(snap["refs"], 1)
+                await second.aclose()
+                self.assertFalse(any(p.exists() for p in paths))
+                self.assertEqual(ns["_SERVING"]["n"], 0)
+
+            asyncio.run(run())
+
+    def test_abandoned_stream_and_invalid_metadata_leave_no_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_ns(Path(tmp))
+            stream = ns["_stream_task_weights"]({})
+            snap = ns["weight_state"].current
+            del stream
+            gc.collect()
+            self.assertEqual(snap["refs"], 0)
+            with self.assertRaises(TypeError):
+                ns["_stream_task_weights"]({"bad": object()})
+            self.assertEqual(snap["refs"], 0)
+
+    def test_concurrent_lazy_publication_writes_once_outside_shard_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_ns(Path(tmp))
+            started, resume = threading.Event(), threading.Event()
+            calls = []
+            write = ns["_write_disk_snapshot"]
+
+            def pause(*args):
+                calls.append(args)
+                started.set()
+                assert resume.wait(5)
+                return write(*args)
+
+            ns["_write_disk_snapshot"] = pause
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(ns["_weight_snapshot_for"], "bf16")
+                self.assertTrue(started.wait(5))
+                try:
+                    self.assertTrue(ns["shard_lock"].acquire(timeout=1))
+                    ns["shard_lock"].release()
+                    second = executor.submit(ns["_weight_snapshot_for"], "bf16")
+                finally:
+                    resume.set()
+                self.assertIs(first.result(), second.result())
+            self.assertEqual(len(calls), 1)
+            self.assertIs(calls[0][1], ns["weight_state"].model)
+            self.assertIs(calls[0][2], ns["weight_state"].engram)
+
     def test_disk_snapshot_restores_weights_on_revert(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_ns(Path(tmp))
-            orig = ns["global_weights"].clone()
+            orig = ns["weight_state"].model.clone()
             self.assertTrue(ns["_publish_weight_snapshot"]())
-            mp = ns["_WEIGHT_SNAPSHOT"]["model_path"]
-            ns["global_weights"].mul_(100.0)
-            self.assertTrue(ns["_restore_tensor_from_bf16_file"](mp, ns["global_weights"], chunk_elems=5))
-            self.assertTrue(torch.allclose(ns["global_weights"], orig.to(torch.bfloat16).float()))
+            mp = ns["weight_state"].current["model_path"]
+            ns["weight_state"].model.mul_(100.0)
+            self.assertTrue(ns["_restore_tensor_from_bf16_file"](mp, ns["weight_state"].model, chunk_elems=5))
+            self.assertTrue(torch.allclose(ns["weight_state"].model, orig.to(torch.bfloat16).float()))
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")

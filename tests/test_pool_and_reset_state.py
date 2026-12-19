@@ -1,6 +1,7 @@
 """Pool matching and reset state: who may share a pool, and what a reset must clear."""
 
 import ast
+from coordinator.state.weights import WeightState
 import tempfile
 import threading
 import time
@@ -90,6 +91,7 @@ class ResetClearsMomentumTest(unittest.TestCase):
         round_tokens_file.write_text("{}")
         round_tokens, round_weight = {"est": 1.0, "seen": 7}, {"applied": 0.6}
         ns = _load(("_reset_weights_to_init",), {
+            "weight_state": WeightState(),
             "build_init_weights": lambda: "init",
             "torch": SimpleNamespace(manual_seed=lambda seed: None, randn=lambda n: _Scalable()),
             "ENG_PARAMS": 4, "loss_ratchet_state": {}, "_save_loss_state": lambda: None,
@@ -180,7 +182,7 @@ def test_admin_reset_clears_round_indexes_in_place_and_preserves_duration():
         "_admin_ok": lambda s: True, "_admin_secret": noop, "_reset_weights_to_init": noop,
         "pool_lock": threading.Lock(), "shard_lock": threading.Lock(), "round_state": tasks.round_state,
         "_persist_round_state": noop, "save_latest_checkpoint": noop, "update_and_save_status": noop,
-        "log": SimpleNamespace(warning=noop), "global_step": 0, "users_db": {},
+        "log": SimpleNamespace(warning=noop), "weight_state": WeightState(step=0), "users_db": {},
     })
     ns["admin_reset_run"](dataset=0, pools_and_round=0)
     assert all(indexes) and ready

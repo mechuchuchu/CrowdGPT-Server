@@ -2,8 +2,8 @@
 
 ## Resume here
 
-**Checkpoint after Phase 3C, 2026-12-19.** Next is **Phase 3D in
-CrowdGPT-Server**. Trace weight publication and snapshot lifetimes.
+**Checkpoint after Phase 3D, 2026-12-19.** Next is **Phase 3E in
+CrowdGPT-Server**. Trace upload sessions, finalization and cleanup.
 Keep the client unchanged as the compatibility reference during server
 state extraction.
 
@@ -67,7 +67,7 @@ Git objects or a source backup as well.
 | 0 | Establish baseline tests and wire comparisons | Initial checks done. Expand fixtures with each extraction. |
 | 1 | Separate Q4, NGD1 and dense conversions. Preserve legacy delivery. | Committed |
 | 2 | Separate device discovery, task interpretation and server settings | Committed |
-| 3 | Give server state explicit owners and preserve synchronization | 3C complete, 3D next |
+| 3 | Give server state explicit owners and preserve synchronization | 3D complete, 3E next |
 | 4 | Separate task downloads, uploads, validation and commit | Planned |
 | 5 | Isolate client model, dataset, device placement and optimizers | Planned |
 | 6 | Extract pool matching, lifecycle, queue draining and aggregation | Planned |
@@ -219,23 +219,53 @@ production restart was performed.
 python -m pytest -q tests/test_{task_state,round_restore,pool_and_reset_state,pool_rescue,state_safety,throughput_step_budget,online_cleanup_and_wte_momentum,agg_queue_persistence,pool_stability_and_matchmaking,restart_drill,upload_to_aggregation}.py
 ```
 
-## Phase 3D–3E — remaining state ownership
+## Phase 3D — resident weights and snapshots
 
-| Slice | Proposed owner | Dependencies and acceptance checks |
-| --- | --- | --- |
-| 3D | `state/weights.py` | Track global weights, Engram weights, step and snapshot references. A held snapshot must remain readable across publication and eviction. Avoid tensor copies. |
-| 3E | `state/uploads.py`, `runtime.py` | Group session state with its existing synchronization and assemble the owners once. Verify concurrent finalize, cancellation, cleanup and restart. |
+Starting from server `97c5f7c` and client `0dd60bc`, the server entry point
+went from 10,546 to 10,479 lines. `coordinator/state/weights.py` owns
+resident model and Engram references, step, the snapshot ring and readers.
+Python code that used the old server globals now accesses
+`server.weight_state.model`, `.engram` and `.step`. The wire fields,
+checkpoint layout and aggregation math stay the same.
 
-### Start Phase 3D
+A new test reproduced deletion between the response header and the first
+weight chunk. Selection now pins disk files before the generator is returned.
+The orphan sweep includes retired snapshots with active readers. A normal
+close, cancellation or an abandoned generator releases the pin. Reload,
+reset and rollback invalidate stale steps. Memory readers keep the original
+tensor by reference. The live fallback used when a disk snapshot cannot be
+built still streams in chunks under the weights lock.
 
-Begin with the snapshot cases in `tests/test_pool_stability_and_matchmaking.py`.
-Trace `_snapshot_acquire`, `_snapshot_release`, `_publish_weight_snapshot`
-and eviction on disk and in memory. Hold a reader across publication,
-verify its original bytes and check deletion after the final release.
+The isolated Python 3.12 CPU suite passed 633 tests with seven warnings.
+One test skipped because the optional `pack_flat` helper was unavailable.
+The final focused run passed 227 tests, including a concurrent cache
+hit and miss during an update added after full-suite collection.
+
+The sparse budget benchmark now uses the current projection schema and
+compares unit updates in round mode with zero momentum. It explicitly
+selects the reject policy for its dense-refusal case. All three sections
+passed, with zero maximum weight difference for the two encodings.
+The test used a 200,000-parameter CPU model. No live GPU training,
+production download or multi-gigabyte deployment was exercised.
+
+```bash
+python -m pytest -q tests/test_{training_fixes,ram_budget_and_leaks,pool_stability_and_matchmaking,reload_checkpoint,throughput_step_budget,agg_queue_persistence,pool_and_reset_state,pool_rescue,state_safety,round_restore,online_cleanup_and_wte_momentum,upload_to_aggregation}.py
+python tools/sparse_budget.py
+```
+
+## Phase 3E — upload state and runtime assembly
+
+Trace `_active_uploads`, `_FINALIZE_RESULTS`, `uploads_lock`, slot limits
+and cleanup across synchronous and asynchronous finalize. Cover concurrent
+finalize, cancellation, retry, expiry and restart before moving session
+state to `state/uploads.py`. Assemble the owners once in `runtime.py`.
+Keep the HTTP and submission pipeline extraction for Phase 4.
 
 ### Ordering that must survive every slice
 
-- For nested acquisitions preserve `pool_lock → shard_lock → weights_lock`.
+- For nested acquisitions preserve `pool_lock → weight_state.publication_lock →
+  shard_lock → weights_lock`. A cache miss releases `shard_lock` before
+  waiting for publication. A cache hit only needs `shard_lock`.
   The online drainer holds `_apply_lock` and briefly enters `pool_lock`.
   Release `pool_lock` before starting the drainer. Preserve the scope covering
   both norm measurements. Keep long weight operations outside `shard_lock`.

@@ -64,7 +64,7 @@ def _payload(block_body, meta_extra, eng=()):
     body = {"taskId": "task-1", "loss": 3.5, "localSteps": 500, "tokensProcessed": 1_000_000,
             "loraRank": 0, "isDelta": True, "weightFormat": "bf16",
             "hasEngram": bool(len(eng)), "engramSparseCount": len(eng[0]) if len(eng) else 0,
-            "crossCheckUsed": False, **meta_extra}
+            "crossCheckUsed": False, "deltaSchema": "embproj1", **meta_extra}
     hdr = json.dumps(body).encode()
     out = bytearray(struct.pack("<I", len(hdr)) + hdr + block_body)
     if len(eng):
@@ -79,9 +79,9 @@ def _patch_server():
     server.MODEL_SIZE = BENCH_MODEL_SIZE
     server.MODEL_CONFIG["dim"] = BENCH_DIM
     server.ENG_NUM_BUCKETS = BENCH_BUCKETS
-    server.global_weights = torch.zeros(BENCH_MODEL_SIZE, dtype=torch.float32)
-    server.global_engram_weights = torch.zeros(BENCH_BUCKETS * BENCH_DIM, dtype=torch.float32)
-    server.global_step = 0
+    server.weight_state.model = torch.zeros(BENCH_MODEL_SIZE, dtype=torch.float32)
+    server.weight_state.engram = torch.zeros(BENCH_BUCKETS * BENCH_DIM, dtype=torch.float32)
+    server.weight_state.step = 0
     server.get_current_user = lambda req: None
     server.handle_checkpoints = lambda: None
     server.save_global_state = lambda: None
@@ -100,7 +100,9 @@ def _patch_server():
     server.HARDEN["REQUIRE_TASK_TICKET"] = False
     server.HARDEN["MIN_TRAIN_TIME_S"] = 0
     server.HARDEN["MIN_SUBMIT_INTERVAL_S"] = 0
-    server._ROUND_TOKENS["est"] = 1.0          # one pool of N tokens -> pool_w == N
+    # Compare the same unit update without carrying momentum between the two encodings.
+    server.CROWDGPT_AGG_MODE = "round"
+    server.CROWDGPT_OUTER_MOMENTUM = 0.0
     server.round_state["current_round"] = 3
     server.round_state["is_aggregating"] = False
     server.db["tasks"]["task-1"] = {
@@ -159,15 +161,15 @@ def part1_real_path():
     df = server.open_delta(spath, n)
     md = server._delta_metadata(spath)
     _aggregate(spath, tokens=1)
-    w_sparse = server.global_weights.clone()
+    w_sparse = server.weight_state.model.clone()
     md_norm = float(md["delta_norm"])
     norm_ok = abs(md_norm - math.sqrt(float((vals.astype(np.float64) ** 2).sum()))) \
         <= 1e-3 * max(1.0, md_norm)
 
     # ---- dense, same numbers
     _reset_pool()
-    server.global_weights = torch.zeros(n, dtype=torch.float32)
-    server.global_step = 0
+    server.weight_state.model = torch.zeros(n, dtype=torch.float32)
+    server.weight_state.step = 0
     dv = torch.tensor(dense_vec, dtype=torch.float32).to(torch.bfloat16)
     t0 = time.perf_counter()
     _submit(_payload(dv.view(torch.int16).numpy().astype(np.uint16).tobytes(),
@@ -176,7 +178,7 @@ def part1_real_path():
     dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
     dense_stored = os.path.getsize(dpath)
     _aggregate(dpath, tokens=1)
-    w_dense = server.global_weights.clone()
+    w_dense = server.weight_state.model.clone()
 
     max_diff = float((w_sparse - w_dense).abs().max())
     ref = torch.tensor(dense_vec, dtype=torch.float32).to(torch.bfloat16).float()
@@ -184,6 +186,7 @@ def part1_real_path():
 
     # ---- the refusal that makes the disk number hold at 100 clients
     server.CLIENT_CODEC = "sparse"
+    server.DENSE_DELTA_POLICY = "reject"
     gate = None
     try:
         _reset_pool()

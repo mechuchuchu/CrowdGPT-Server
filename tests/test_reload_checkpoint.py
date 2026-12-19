@@ -9,6 +9,7 @@ tiny stub that supports the operations the extracted code uses.
 Run:  python3 -m unittest discover -s tests -v
 """
 import ast
+from coordinator.state.weights import WeightState
 import logging
 import os
 import tempfile
@@ -110,9 +111,8 @@ class ReloadCheckpointTest(unittest.TestCase):
             "ENGRAM_CHECKPOINT_FILE": self.dir / "engram_latest.bin",
             "MODEL_SIZE": MODEL_SIZE, "ENG_PARAMS": ENG_PARAMS,
             # in-memory module state that is "already loaded" before the reload
-            "global_weights": _FakeTensor(self.old_model.copy()),
-            "global_engram_weights": _FakeTensor(self.old_engram.copy()),
-            "global_step": 500,
+            "weight_state": WeightState(_FakeTensor(self.old_model.copy()),
+                                        _FakeTensor(self.old_engram.copy()), 500),
             "loss_ratchet_state": {"lastAcceptedLoss": 1.0, "lastAcceptedStep": 500},
             "_trim_heap": lambda: 0.0,
             "round_state": {"is_aggregating": False},
@@ -149,6 +149,16 @@ class ReloadCheckpointTest(unittest.TestCase):
 
     # --- the bug ------------------------------------------------------------
 
+    def test_reload_invalidates_cached_steps_without_mutating_a_held_tensor(self):
+        state = self.ns["weight_state"]
+        held = {"step": 100, "model": self.old_model, "refs": 0, "evicted": False}
+        state.publish(held, 3)
+        self._step_files(100, np.zeros(MODEL_SIZE), np.zeros(ENG_PARAMS))
+        self._reload(100)
+        self.assertIsNone(state.select(100))
+        self.assertTrue(held["evicted"])
+        self.assertIs(held["model"], self.old_model)
+
     def test_reload_with_engram_updates_module_engram(self):
         model = np.arange(MODEL_SIZE, dtype=np.float32)
         engram = np.arange(ENG_PARAMS, dtype=np.float32) + 100
@@ -157,9 +167,9 @@ class ReloadCheckpointTest(unittest.TestCase):
         res = self._reload(100)
 
         self.assertEqual(res, {"status": "reloaded", "step": 100})
-        self.assertEqual(self.ns["global_step"], 100)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, engram)
+        self.assertEqual(self.ns["weight_state"].step, 100)
+        np.testing.assert_array_equal(self.ns["weight_state"].model.arr, model)
+        np.testing.assert_array_equal(self.ns["weight_state"].engram.arr, engram)
 
     def test_reload_with_engram_saves_reloaded_engram_to_latest(self):
         model = np.arange(MODEL_SIZE, dtype=np.float32)
@@ -197,13 +207,13 @@ class ReloadCheckpointTest(unittest.TestCase):
         self._step_files(100, model, engram)
         self._reload(100)
         # simulate a restart-style reload of the latest files written above
-        self.ns["global_weights"] = _FakeTensor(self.old_model.copy())
-        self.ns["global_engram_weights"] = _FakeTensor(self.old_engram.copy())
+        self.ns["weight_state"].model = _FakeTensor(self.old_model.copy())
+        self.ns["weight_state"].engram = _FakeTensor(self.old_engram.copy())
 
         self._reload(-1)
 
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, engram)
+        np.testing.assert_array_equal(self.ns["weight_state"].model.arr, model)
+        np.testing.assert_array_equal(self.ns["weight_state"].engram.arr, engram)
 
     # --- unchanged behaviour on the other paths --------------------------------
 
@@ -213,9 +223,9 @@ class ReloadCheckpointTest(unittest.TestCase):
 
         self._reload(100)
 
-        self.assertEqual(self.ns["global_step"], 100)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, self.old_engram)
+        self.assertEqual(self.ns["weight_state"].step, 100)
+        np.testing.assert_array_equal(self.ns["weight_state"].model.arr, model)
+        np.testing.assert_array_equal(self.ns["weight_state"].engram.arr, self.old_engram)
         np.testing.assert_array_equal(_read_f32(self.dir / "engram_latest.bin"), self.old_engram)
 
     def test_reload_with_wrong_size_engram_keeps_current_engram(self):
@@ -226,8 +236,8 @@ class ReloadCheckpointTest(unittest.TestCase):
         res = self._reload(100)
 
         self.assertEqual(res["step"], 100)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, self.old_engram)
+        np.testing.assert_array_equal(self.ns["weight_state"].model.arr, model)
+        np.testing.assert_array_equal(self.ns["weight_state"].engram.arr, self.old_engram)
         np.testing.assert_array_equal(_read_f32(self.dir / "engram_latest.bin"), self.old_engram)
         np.testing.assert_array_equal(_read_f32(self.dir / "engram_step_100.bin"), bad_engram)
 
@@ -238,9 +248,9 @@ class ReloadCheckpointTest(unittest.TestCase):
             self._reload(100)
 
         self.assertEqual(cm.exception.status_code, 400)
-        self.assertEqual(self.ns["global_step"], 500)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, self.old_model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, self.old_engram)
+        self.assertEqual(self.ns["weight_state"].step, 500)
+        np.testing.assert_array_equal(self.ns["weight_state"].model.arr, self.old_model)
+        np.testing.assert_array_equal(self.ns["weight_state"].engram.arr, self.old_engram)
         self.assertFalse((self.dir / "engram_latest.bin").exists())
         self.assertEqual(self.calls, [])
 
@@ -261,8 +271,8 @@ class ReloadCheckpointTest(unittest.TestCase):
         with self.assertRaises(_HTTPException) as cm:
             self._reload(100)
         self.assertEqual(cm.exception.status_code, 409)
-        self.assertEqual(self.ns["global_step"], 500)
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, self.old_model)
+        self.assertEqual(self.ns["weight_state"].step, 500)
+        np.testing.assert_array_equal(self.ns["weight_state"].model.arr, self.old_model)
         self.assertEqual(self.calls, [])
 
     def test_reload_latest_loads_engram_from_latest_file(self):
@@ -273,8 +283,8 @@ class ReloadCheckpointTest(unittest.TestCase):
 
         self._reload(-1)
 
-        np.testing.assert_array_equal(self.ns["global_weights"].arr, model)
-        np.testing.assert_array_equal(self.ns["global_engram_weights"].arr, engram)
+        np.testing.assert_array_equal(self.ns["weight_state"].model.arr, model)
+        np.testing.assert_array_equal(self.ns["weight_state"].engram.arr, engram)
 
     def test_reload_resets_ratchet_and_runs_post_reload_hooks(self):
         self._step_files(100, np.zeros(MODEL_SIZE), np.zeros(ENG_PARAMS))
@@ -337,7 +347,7 @@ def _undeclared_global_assignments(tree, names):
 class GlobalDeclarationTest(unittest.TestCase):
     """Static guard: no function may rebind the global model state without `global`."""
 
-    STATE = {"global_weights", "global_engram_weights", "global_step"}
+    STATE = {"weight_state", "global_weights", "global_engram_weights", "global_step"}
 
     def _scan(self, source):
         source = textwrap.dedent(source)
@@ -349,16 +359,11 @@ class GlobalDeclarationTest(unittest.TestCase):
         self.assertEqual(_undeclared_global_assignments(tree, self.STATE), [])
 
     def test_guard_detects_original_reload_bug(self):
-        # server.py as it was before the fix, rebuilt in memory only.
-        head = ('@app.post("/api/admin/reload")\n'
-                'def reload_checkpoint(request: Request = None, step: int = -1, secret: str = ""):\n')
-        fixed = head + "    global global_weights, global_engram_weights, global_step\n"
-        source = SERVER_PY.read_text(encoding="utf-8")
-        self.assertEqual(source.count(fixed), 1)
-        old = source.replace(fixed, head + "    global global_weights, global_step\n")
-
-        offenders = _undeclared_global_assignments(ast.parse(old), self.STATE)
-
+        offenders = self._scan("""
+            def reload_checkpoint():
+                global global_weights, global_step
+                global_engram_weights = load_engram()
+        """)
         self.assertEqual(len(offenders), 1)
         self.assertRegex(offenders[0], r"^reload_checkpoint:\d+:global_engram_weights$")
 

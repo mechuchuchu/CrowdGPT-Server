@@ -87,7 +87,19 @@ extends the queue in persisted order. The drainer takes at most
 `ONLINE_AGG_MAX_BATCH` entries as a list. `onlineQueueDepth` counts only
 waiting entries. The server still owns persistence, draining, files and locks.
 
-- Acquire nested locks in the order `pool_lock`, `shard_lock`, `weights_lock`.
+[WeightState](../coordinator/state/weights.py) holds resident tensor
+references, the step and the immutable snapshot ring. A disk stream pins
+its chosen snapshot under `shard_lock` before sending a header. Eviction
+keeps both paths visible to the orphan sweep until the last reader exits.
+An in-memory reader retains the original tensors directly.
+
+Only cache misses wait for `weight_state.publication_lock`. This lock
+serializes snapshot construction with the full weight update, including
+the gaps between bands. Snapshot writes run outside `shard_lock`. The
+server owns disk encoding, stream responses and checkpoint persistence.
+
+- When nesting locks, acquire `pool_lock`, `weight_state.publication_lock`,
+  `shard_lock` and `weights_lock` in that order.
 - Keep the before and after norm checks inside the same `_apply_lock` scope.
 - Protect `_online_agg_queue` and `_delta_pins` with `pool_lock`.
   Cleanup must preserve files until aggregation releases them.
@@ -100,6 +112,7 @@ Run from an isolated checkout. Importing `server.py` can create local state.
 
 ```sh
 python -m pytest -q tests/test_coordinator_config.py tests/test_gpu_name_classes.py tests/test_xpu_pooling.py tests/test_pool_hardware_breakdown.py
+python -m pytest -q tests/test_pool_stability_and_matchmaking.py tests/test_ram_budget_and_leaks.py tests/test_reload_checkpoint.py
 python -m pytest -q tests/test_weight_codecs.py tests/test_engram_q4_and_guardrails.py
 python -m pytest -q tests/test_upload_to_aggregation.py tests/test_aggregation_v2.py tests/test_sparse_delta.py tests/test_agg_queue_persistence.py
 ```

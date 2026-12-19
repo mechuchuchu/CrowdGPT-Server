@@ -2,6 +2,7 @@
 that was delivered (rescue seat)."""
 
 import ast
+from coordinator.state.weights import WeightState
 from coordinator.state.pools import PoolState
 from coordinator import hardware
 import json
@@ -53,7 +54,7 @@ def _ns(**over):
                         "RESCUE_MIN_LEFT_S": 900, "RESCUE_DL_MARGIN_S": 300},
         "ROUND_END_MARGIN_S": 300,
         "CROWDGPT_MAX_STALE_STEPS": 64,
-        "global_step": 100,
+        "weight_state": WeightState(step=100),
         "_round_time_left_s": lambda: 7200.0,
         "PUB": _Pub(),
         "_persist_pool_weight_step": lambda pool: None,
@@ -125,10 +126,10 @@ class OpenSeatTests(unittest.TestCase):
         self._assert_refused(_load(OPEN, _ns(_round_time_left_s=lambda: 300 + 899)), _pool())
 
     def test_refuses_stale_base(self):
-        self._assert_refused(_load(OPEN, _ns(global_step=133)), _pool(base_step=100))
+        self._assert_refused(_load(OPEN, _ns(weight_state=WeightState(step=133))), _pool(base_step=100))
 
     def test_base_at_the_limit_is_fine(self):
-        ns = _load(OPEN, _ns(global_step=132))
+        ns = _load(OPEN, _ns(weight_state=WeightState(step=132)))
         self.assertTrue(ns["_open_rescue_seat"](_pool(base_step=100), "silent", 1000.0))
 
 
@@ -284,7 +285,7 @@ class TakeSeatTests(unittest.TestCase):
         self._assert_not_taken()
 
     def test_refuses_when_base_went_stale_while_open(self):
-        self.ns["global_step"] = 100 + 33
+        self.ns["weight_state"].step = 100 + 33
         self._assert_not_taken()
 
     def test_refuses_pool_without_members(self):
@@ -329,7 +330,7 @@ class MatchmakeHookTests(unittest.TestCase):
         ns["round_state"]["current_round"] = 7
         if with_helper:
             ns.update(PUB=_Pub(), CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
-                      MODEL_CONFIG={"maxSeqLen": 2048}, math=math, global_step=100,
+                      MODEL_CONFIG={"maxSeqLen": 2048}, math=math, weight_state=WeightState(step=100),
                       CROWDGPT_MAX_STALE_STEPS=64, LEGACY_CLIENT_LR=1e-4)
             ns["MATCHMAKING"].update(RESCUE_ENABLED=True, RESCUE_DL_MARGIN_S=300)
             _load(("_rescue_seat_fits", "_take_rescue_seat"), ns)
@@ -502,7 +503,7 @@ class CleanupTickTests(unittest.TestCase):
         # Pools reloaded after a restart have no base_step and no rescue state.
         p = self._add(["a", "b"], ["a"], age=4600)
         del p["base_step"]
-        self.ns["global_step"] = 10_000
+        self.ns["weight_state"].step = 10_000
         self._seen("a", 10); self._seen("b", 10)
         self.ns["_pool_cleanup_tick"]()
         self.assertNotIn("rescue", p)
@@ -600,7 +601,7 @@ class PoolDeadlineTests(unittest.TestCase):
         self.assertEqual(ns["_pool_deadline"](pool, now), now + 123.0)
 
     def test_payload_carries_deadline(self):
-        ns = _ns(db={"tasks": {}}, _WEIGHT_SNAPSHOTS={},
+        ns = _ns(db={"tasks": {}},
                  round_state={"current_round": 7, "round_duration_hours": 3},
                  _build_hf_weights_metadata=lambda fmt, target_step=None: None,
                  MODEL_SIZE=1, ENG_PARAMS=1, MODEL_CONFIG={"maxSeqLen": 2048},
