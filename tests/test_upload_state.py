@@ -218,3 +218,28 @@ def test_assembly_failure_keeps_parts_for_retry(session, tmp_path, monkeypatch):
     assert server._finalize_upload(None, {}, UID) == {"status": "success"}
     assert calls == [b"abc"]
     assert not part.exists() and UID not in server._active_uploads
+
+
+@pytest.mark.parametrize("limit,total,detail", [
+    (3, 6, "Chunk larger than declared chunkSize"),
+    (4, 5, "Upload larger than declared totalBytes"),
+])
+def test_declared_limits_preserve_previous_part(session, monkeypatch, limit, total, detail):
+    monkeypatch.setattr(server, "_banned_reason", lambda request: None)
+    session.update(chunks=2, chunk_size=limit, total_bytes=total, bytes_received=3,
+                   received={0}, chunk_sizes={0: 3})
+    part = session["dir"] / "part_000000.bin"
+    part.write_bytes(b"old")
+
+    async def stream():
+        yield b"a"
+        yield b"bcd"
+
+    request = SimpleNamespace(stream=stream, headers={})
+    with pytest.raises(server.HTTPException) as exc:
+        asyncio.run(server.submit_chunk(request, UID, 1))
+    assert (exc.value.status_code, exc.value.detail) == (413, detail)
+    assert session["bytes_received"] == 3 and session["writers"] == 0
+    assert session["received"] == {0} and session["chunk_sizes"] == {0: 3}
+    assert list(session["dir"].iterdir()) == [part]
+    assert part.read_bytes() == b"old"

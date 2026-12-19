@@ -61,11 +61,6 @@ class SourceChecksTest(unittest.TestCase):
     def test_local_steps_clamped_to_assigned_steps(self):
         self.assertIn('task_meta.get("targetLocalSteps")', SOURCE)
 
-    def test_chunks_checked_against_declared_sizes(self):
-        body = ast.unparse(_function("submit_chunk"))
-        self.assertIn("Chunk larger than declared chunkSize", body)
-        self.assertIn("Upload larger than declared totalBytes", body)
-
     def test_finalize_requires_granted_object_key(self):
         self.assertIn("object_key_mismatch", ast.unparse(_function("_process_claimed_upload")))
 
